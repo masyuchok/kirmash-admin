@@ -76,6 +76,7 @@ namespace backend.Models
         public decimal ShippingGrossAmount { get; set; }
         public decimal ShippingNetAmount { get; set; }
         public string InvoiceFileName { get; set; } = string.Empty;
+        public string Comment { get; set; } = string.Empty;
         public List<VatReportDetailsPolandItem> Items { get; set; } = new();
     }
 

@@ -32,7 +32,6 @@ public sealed class BooksController : ControllerBase
         try
         {
             BookLookupCandidateDto result = await _lookup.ImportFromUrlAsync(
-                request.SessionId,
                 request.Url,
                 cancellationToken );
             return Ok( result );
@@ -44,6 +43,30 @@ public sealed class BooksController : ControllerBase
         catch (Exception ex)
         {
             return StatusCode( 500, new { error = "Памылка чытання спасылкі", details = ex.Message } );
+        }
+    }
+
+    [HttpPost( "lookup/page-images" )]
+    public async Task<ActionResult<BookPageImagesDto>> LookupPageImages(
+        [FromBody] BookLookupFromUrlRequest request,
+        CancellationToken cancellationToken )
+    {
+        try
+        {
+            BookPageImagesDto result = await _lookup.ExtractPageImagesAsync(
+                request.Url,
+                cancellationToken );
+            return Ok( result );
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest( new { error = ex.Message } );
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(
+                500,
+                new { error = "Памылка чытання фота са старонкі", details = ex.Message } );
         }
     }
 

@@ -18,6 +18,7 @@ import {
   normalizePageCount,
   normalizePlace,
   normalizeTranslation,
+  extractTranslatorFromText,
   normalizeYear,
 } from '@/lib/books/bibliographicFields';
 
@@ -194,12 +195,14 @@ function readProductId(product: unknown): number | null {
 
 function candidateIsRich(cand: BookLookupCandidate | null): boolean {
   if (!cand?.title?.trim()) return false;
+  // Kamunikat Store-by-slug often returns attrs/ISBN without images; only stop
+  // early when we already have a cover (WP _embed / Store-by-id may still add it).
+  if (!cand.coverImageUrl?.trim()) return false;
   return Boolean(
-    cand.author?.trim() &&
-      (cand.coverImageUrl?.trim() ||
-        (cand.salePrice != null && cand.salePrice > 0) ||
-        cand.isbn?.trim() ||
-        cand.description?.trim())
+    cand.author?.trim() ||
+      (cand.salePrice != null && cand.salePrice > 0) ||
+      cand.isbn?.trim() ||
+      cand.description?.trim()
   );
 }
 
@@ -209,20 +212,57 @@ function pickRicherCandidate(
 ): BookLookupCandidate | null {
   if (!a) return b;
   if (!b) return a;
-  const score = (c: BookLookupCandidate) =>
-    (c.title?.trim() ? 1 : 0) +
-    (c.author?.trim() ? 3 : 0) +
-    (c.description?.trim() ? 2 : 0) +
-    (c.coverImageUrl?.trim() ? 2 : 0) +
-    (c.isbn?.trim() ? 2 : 0) +
-    (c.publisher?.trim() ? 1 : 0) +
-    (c.salePrice != null && c.salePrice > 0 ? 2 : 0) +
-    (c.weightKg != null && c.weightKg > 0 ? 1 : 0) +
-    (c.coverType ? 1 : 0) +
-    (c.year != null ? 1 : 0) +
-    (c.pageCount != null ? 1 : 0) +
-    (c.placeOfPublication?.trim() ? 1 : 0);
-  return score(b) > score(a) ? b : a;
+  // Prefer whichever side has the cover, then fill missing fields from the other.
+  const merged = mergeShopCandidates(a, b);
+  return merged;
+}
+
+/** Merge two browser shop payloads field-by-field (non-empty wins). */
+function mergeShopCandidates(
+  primary: BookLookupCandidate,
+  secondary: BookLookupCandidate
+): BookLookupCandidate {
+  const text = (x?: string | null, y?: string | null) => {
+    const a = (x ?? '').trim();
+    return a || (y ?? '').trim() || null;
+  };
+  const num = (x?: number | null, y?: number | null) =>
+    x != null && Number(x) > 0 ? x : y != null && Number(y) > 0 ? y : null;
+  const list = (x?: string[] | null, y?: string[] | null) => {
+    const left = (x ?? []).map((u) => u.trim()).filter(Boolean);
+    const right = (y ?? []).map((u) => u.trim()).filter(Boolean);
+    return right.length > left.length ? right : left.length > 0 ? left : right;
+  };
+  return {
+    title:
+      text(primary.title, secondary.title) || primary.title || secondary.title,
+    author: text(primary.author, secondary.author),
+    isbn: text(primary.isbn, secondary.isbn),
+    publisher: text(primary.publisher, secondary.publisher),
+    description: text(primary.description, secondary.description),
+    coverImageUrl: text(primary.coverImageUrl, secondary.coverImageUrl),
+    additionalImageUrls: list(
+      primary.additionalImageUrls,
+      secondary.additionalImageUrls
+    ),
+    weightKg: num(primary.weightKg, secondary.weightKg),
+    salePrice: num(primary.salePrice, secondary.salePrice),
+    coverType: text(primary.coverType, secondary.coverType),
+    ageRating: text(primary.ageRating, secondary.ageRating),
+    format: text(primary.format, secondary.format),
+    illustrator: text(primary.illustrator, secondary.illustrator),
+    language: text(primary.language, secondary.language),
+    pageCount: num(primary.pageCount, secondary.pageCount),
+    placeOfPublication: text(
+      primary.placeOfPublication,
+      secondary.placeOfPublication
+    ),
+    translation: text(primary.translation, secondary.translation),
+    year: num(primary.year, secondary.year),
+    url: text(primary.url, secondary.url) || primary.url || secondary.url,
+    source: primary.source || secondary.source,
+    snippet: text(primary.snippet, secondary.snippet),
+  };
 }
 
 function mapShopProduct(
@@ -333,7 +373,7 @@ function mapShopProduct(
   }
 
   const description = extractPlainDescription(p);
-  const imageUrls = extractImageUrls(p);
+  const imageUrls = extractImageUrls(p, pageUrl);
   const coverImageUrl = imageUrls[0] ?? null;
   const additionalImageUrls = imageUrls.slice(1);
   const weightKg =
@@ -369,8 +409,9 @@ function mapShopProduct(
     extractPublisherFromText(name);
   const translation =
     normalizeTranslation(translationRaw) ||
+    extractTranslatorFromText(description) ||
     normalizeTranslation(description) ||
-    translationRaw;
+    null;
   const year = normalizeYear(yearRaw) || normalizeYear(description);
   return {
     title: title || name,
@@ -414,18 +455,26 @@ function formatAuthorFirstLast(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (parts.length !== 2) return name.trim();
   const [a, b] = parts;
-  const looksSurname = (t: string) =>
+  // Clear surname morphology; excludes ambiguous -іна (Крысьціна vs Ільіна).
+  const looksStrongSurname = (t: string) =>
     /-/.test(t) ||
-    /віч$|вич$|ўна$|евна$|овна$|скі$|ская$|цкая$|cki$|cka$|ska$|ski$|енка$|энка$|оў$|ёў$|ов$|ова$|ева$|ёва$|ава$|ина$|іна$|ына$|ук$|юк$|як$|ец$|шк$|ік$|ык$/i.test(
+    /віч$|вич$|ўна$|евна$|овна$|скі$|ская$|цкая$|ckaite$|skaite$|cki$|cka$|ska$|ski$|енка$|энка$|оў$|ёў$|ов$|ова$|ева$|ёва$|ава$|айце$|айте$|айтэ$|іце$|ите$|ітэ$|итэ$|утэ$|уте$|ук$|юк$|як$|ец$|шк$|ік$|ык$/i.test(
       t
     );
+  const looksSurname = (t: string) =>
+    looksStrongSurname(t) || (t.length >= 4 && /ина$|іна$|ына$/i.test(t));
   const looksGiven = (t: string) => {
-    if (/-/.test(t) || looksSurname(t)) return false;
-    if (/[ая]$|ія$|ия$/i.test(t)) return true;
+    if (/-/.test(t) || looksStrongSurname(t)) return false;
+    // Feminine given names incl. Крысьціна / Кацярына (-іна).
+    if (/[ая]$|ія$|ия$|іна$|ина$|ына$/i.test(t)) return true;
     return t.length <= 8;
   };
+  // Strong surname first (Сабаляўскайце Крысьціна) → GivenName Surname.
+  if (looksStrongSurname(a) && !looksStrongSurname(b)) return `${b} ${a}`;
+  if (looksStrongSurname(b) && !looksStrongSurname(a)) return `${a} ${b}`;
   // Surname GivenName → GivenName Surname
-  if (looksSurname(a) && !looksSurname(b)) return `${b} ${a}`;
+  if (looksSurname(a) && looksGiven(b) && !looksGiven(a)) return `${b} ${a}`;
+  if (looksSurname(a) && !looksSurname(b) && looksGiven(b)) return `${b} ${a}`;
   if (looksGiven(b) && !looksGiven(a)) return `${b} ${a}`;
   return `${a} ${b}`;
 }
@@ -488,13 +537,31 @@ function extractSalePrice(product: Record<string, unknown>): number | null {
   return null;
 }
 
-function extractImageUrls(product: Record<string, unknown>): string[] {
+function extractImageUrls(
+  product: Record<string, unknown>,
+  pageUrl?: URL
+): string[] {
   const urls: string[] = [];
   const seen = new Set<string>();
 
   const tryAdd = (src: unknown) => {
     if (typeof src !== 'string') return;
-    const trimmed = src.trim();
+    let trimmed = src.trim();
+    if (!trimmed || trimmed.startsWith('data:')) return;
+    if (trimmed.startsWith('//')) trimmed = `https:${trimmed}`;
+    // First URL from srcset: "https://… 1x, https://… 2x"
+    if (!/^https?:\/\//i.test(trimmed) && trimmed.includes(' ')) {
+      const first = trimmed.split(/\s+/)[0]?.trim() ?? '';
+      if (first) trimmed = first;
+    }
+    // Relative shop paths (Shoper /userdata/…, /environment/cache/…)
+    if (!/^https?:\/\//i.test(trimmed) && pageUrl) {
+      try {
+        trimmed = new URL(trimmed, pageUrl.origin).toString();
+      } catch {
+        return;
+      }
+    }
     if (!/^https?:\/\//i.test(trimmed)) return;
     const normalized = trimmed.replace(
       /-\d+x\d+(?=\.(?:jpe?g|png|webp|gif)$)/i,
@@ -506,11 +573,23 @@ function extractImageUrls(product: Record<string, unknown>): string[] {
     urls.push(normalized);
   };
 
+  const addFromImageObject = (image: unknown) => {
+    if (!image || typeof image !== 'object') return;
+    const img = image as Record<string, unknown>;
+    tryAdd(img.src);
+    tryAdd(img.source_url);
+    tryAdd(img.url);
+    tryAdd(img.thumbnail);
+    tryAdd(img.srcset);
+  };
+
   const images = Array.isArray(product.images) ? product.images : [];
   for (const image of images) {
-    if (!image || typeof image !== 'object') continue;
-    tryAdd((image as { src?: unknown }).src);
+    addFromImageObject(image);
   }
+  addFromImageObject(product.image);
+  tryAdd(product.featured_image);
+  tryAdd(product.featuredImage);
 
   // WP REST &_embed=1
   const embedded = product._embedded;
@@ -523,6 +602,7 @@ function extractImageUrls(product: Record<string, unknown>): string[] {
         if (!media || typeof media !== 'object') continue;
         const m = media as Record<string, unknown>;
         tryAdd(m.source_url);
+        tryAdd(m.link);
         const details = m.media_details;
         if (details && typeof details === 'object') {
           const sizes = (details as { sizes?: unknown }).sizes;
@@ -530,6 +610,10 @@ function extractImageUrls(product: Record<string, unknown>): string[] {
             const full = (sizes as { full?: unknown }).full;
             if (full && typeof full === 'object') {
               tryAdd((full as { source_url?: unknown }).source_url);
+            }
+            const large = (sizes as { large?: unknown }).large;
+            if (large && typeof large === 'object') {
+              tryAdd((large as { source_url?: unknown }).source_url);
             }
           }
         }

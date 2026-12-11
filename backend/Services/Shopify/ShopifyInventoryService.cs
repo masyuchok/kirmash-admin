@@ -261,7 +261,12 @@ public class ShopifyInventoryService
         string? seoTitle = (input.SeoTitle ?? string.Empty).Trim();
         string? seoDescription = (input.SeoDescription ?? string.Empty).Trim();
 
-        // Prefer setting SEO after create — some shops reject global SEO tags on REST create.
+        // Latin handle on create — otherwise Shopify slugifies Cyrillic titles as-is.
+        if (!string.IsNullOrWhiteSpace( handle ))
+        {
+            productPayload["handle"] = handle;
+        }
+
         string? vendor = (input.Vendor ?? string.Empty).Trim();
         if (!string.IsNullOrWhiteSpace( vendor ))
         {
@@ -585,6 +590,13 @@ public class ShopifyInventoryService
         if (!string.IsNullOrWhiteSpace( description ))
         {
             productPayload["body_html"] = description;
+        }
+
+        // Latin handle on create — otherwise Shopify auto-slugifies Cyrillic titles.
+        string? handleTrimmed = string.IsNullOrWhiteSpace( handle ) ? null : handle.Trim();
+        if (!string.IsNullOrWhiteSpace( handleTrimmed ))
+        {
+            productPayload["handle"] = handleTrimmed;
         }
 
         string tags = BuildBookProductTags( barcodeTrimmed, authorTrimmed, coverTypeNorm );
@@ -2642,9 +2654,12 @@ public class ShopifyInventoryService
             return;
         }
 
+        bool graphqlOk = false;
         try
         {
-            Dictionary<string, object?> product = new()
+            // Use JsonObject so nested seo{} serializes reliably (Dictionary-in-object
+            // sometimes drops nested maps with System.Text.Json + polymorphic object).
+            JsonObject product = new()
             {
                 ["id"] = $"gid://shopify/Product/{productId}",
             };
@@ -2656,7 +2671,7 @@ public class ShopifyInventoryService
             if (!string.IsNullOrWhiteSpace( trimmedTitle )
                 || !string.IsNullOrWhiteSpace( trimmedDescription ))
             {
-                Dictionary<string, object?> seo = new();
+                JsonObject seo = new();
                 if (!string.IsNullOrWhiteSpace( trimmedTitle ))
                 {
                     seo["title"] = trimmedTitle;
@@ -2681,23 +2696,101 @@ public class ShopifyInventoryService
                     "SEO productUpdate failed for product {ProductId}: {Error}",
                     productId,
                     error );
-                return;
             }
-
-            using (document)
+            else
             {
-                if (HasProductUpdateUserErrors( document, out string? userError ))
+                using (document)
                 {
-                    _logger.LogWarning(
-                        "SEO productUpdate userErrors for product {ProductId}: {Error}",
-                        productId,
-                        userError );
+                    if (HasProductUpdateUserErrors( document, out string? userError ))
+                    {
+                        _logger.LogWarning(
+                            "SEO productUpdate userErrors for product {ProductId}: {Error}",
+                            productId,
+                            userError );
+                    }
+                    else
+                    {
+                        graphqlOk = true;
+                    }
                 }
             }
         }
         catch (Exception ex)
         {
-            _logger.LogWarning( ex, "Failed to set SEO for product {ProductId}", productId );
+            _logger.LogWarning( ex, "Failed to set SEO via GraphQL for product {ProductId}", productId );
+        }
+
+        if (graphqlOk)
+        {
+            return;
+        }
+
+        // REST fallback: handle + legacy global SEO tags (Shopify still honors these).
+        await TrySetProductSeoViaRestAsync(
+            shop,
+            accessToken,
+            productId,
+            trimmedHandle,
+            trimmedTitle,
+            trimmedDescription );
+    }
+
+    private async Task TrySetProductSeoViaRestAsync(
+        string shop,
+        string accessToken,
+        string productId,
+        string? handle,
+        string? seoTitle,
+        string? seoDescription )
+    {
+        try
+        {
+            Dictionary<string, object?> product = new()
+            {
+                ["id"] = long.Parse( productId, CultureInfo.InvariantCulture ),
+            };
+            if (!string.IsNullOrWhiteSpace( handle ))
+            {
+                product["handle"] = handle;
+            }
+
+            if (!string.IsNullOrWhiteSpace( seoTitle ))
+            {
+                product["metafields_global_title_tag"] = seoTitle;
+            }
+
+            if (!string.IsNullOrWhiteSpace( seoDescription ))
+            {
+                product["metafields_global_description_tag"] = seoDescription;
+            }
+
+            if (product.Count <= 1)
+            {
+                return;
+            }
+
+            HttpClient client = _httpClientFactory.CreateClient( "Shopify" );
+            string payload = JsonSerializer.Serialize( new { product } );
+            using StringContent content = new( payload, Encoding.UTF8, "application/json" );
+            using HttpResponseMessage response = await ShopifyAuthorizedHttp.SendAsync(
+                client,
+                accessToken,
+                HttpMethod.Put,
+                ShopifyApi.RestUrl( shop, $"products/{productId}.json" ),
+                content );
+            string body = await response.Content.ReadAsStringAsync();
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning(
+                    "SEO REST update failed for product {ProductId}: {Status} {Body}",
+                    productId,
+                    (int)response.StatusCode,
+                    body.Length > 400 ? body[..400] : body );
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning( ex, "Failed to set SEO via REST for product {ProductId}", productId );
         }
     }
 
@@ -4853,6 +4946,41 @@ public class ShopifyInventoryService
         }
 
         return variants[0].GetProperty( "id" ).GetInt64();
+    }
+
+    /// <summary>
+    /// First Shopify variant id for a product (Default Title / single-SKU). Empty when missing.
+    /// </summary>
+    public async Task<string> TryResolveDefaultVariantIdAsync(
+        string shop,
+        string accessToken,
+        string productId )
+    {
+        long? numericId = ShopifyIds.TryParseNumericProductId(
+            ShopifyIds.NormalizeProductId( productId ) );
+        if (!numericId.HasValue
+            || string.IsNullOrWhiteSpace( shop )
+            || string.IsNullOrWhiteSpace( accessToken ))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            HttpClient client = _httpClientFactory.CreateClient( "Shopify" );
+            long variantId = await GetPrimaryVariantIdByProductAsync(
+                client,
+                shop,
+                numericId.Value,
+                accessToken );
+            return variantId > 0
+                ? ShopifyIds.NormalizeVariantId( variantId.ToString() )
+                : string.Empty;
+        }
+        catch
+        {
+            return string.Empty;
+        }
     }
 
     private static async Task<JsonElement> GetProductJsonAsync(

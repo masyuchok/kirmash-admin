@@ -16,7 +16,8 @@ export function normalizeAgeRating(
     return '18+';
   }
 
-  const plus = t.match(/\b(\d{1,2})\s*\+/);
+  // "+" must not start a phone country code ("0 +375…").
+  const plus = t.match(/\b(\d{1,2})\s*\+(?!\d)/);
   if (plus) {
     const age = Number(plus[1]);
     if (Number.isFinite(age) && age >= 0 && age <= 21) return `${age}+`;

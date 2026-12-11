@@ -356,6 +356,35 @@ public sealed class OdooProductService
             OdooBukinistkaSessionResolver.UserFriendlySessionExpiredMessage );
     }
 
+    public async Task<Dictionary<int, string>> GetBarcodesByProductIdsWithSyncSessionAsync(
+        IReadOnlyCollection<int> productIds,
+        CancellationToken cancellationToken = default )
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            OdooSession session = await _sessions.ResolveSyncSessionAsync(
+                cancellationToken,
+                forceRefresh: attempt > 0 );
+            try
+            {
+                return await GetBarcodesByProductIdsAsync( session, productIds, cancellationToken );
+            }
+            catch (UnauthorizedAccessException ex) when (
+                attempt == 0
+                && (OdooBukinistkaSessionResolver.IsSessionExpiredMessage( ex.Message )
+                    || string.Equals(
+                        ex.Message,
+                        OdooBukinistkaSessionResolver.UserFriendlySessionExpiredMessage,
+                        StringComparison.Ordinal )))
+            {
+                _sessions.InvalidateSyncSession();
+            }
+        }
+
+        throw new UnauthorizedAccessException(
+            OdooBukinistkaSessionResolver.UserFriendlySessionExpiredMessage );
+    }
+
     public async Task<OdooProductSnapshot> GetProductSnapshotAsync(
         HttpRequest request,
         int productId,
@@ -365,6 +394,36 @@ public sealed class OdooProductService
             request,
             session => GetProductSnapshotAsync( session, productId, cancellationToken ),
             cancellationToken );
+    }
+
+    /// <summary>Product snapshot via Bukinistka sync Odoo session (shared catalog).</summary>
+    public async Task<OdooProductSnapshot> GetProductSnapshotWithSyncSessionAsync(
+        int productId,
+        CancellationToken cancellationToken = default )
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            OdooSession session = await _sessions.ResolveSyncSessionAsync(
+                cancellationToken,
+                forceRefresh: attempt > 0 );
+            try
+            {
+                return await GetProductSnapshotAsync( session, productId, cancellationToken );
+            }
+            catch (UnauthorizedAccessException ex) when (
+                attempt == 0
+                && (OdooBukinistkaSessionResolver.IsSessionExpiredMessage( ex.Message )
+                    || string.Equals(
+                        ex.Message,
+                        OdooBukinistkaSessionResolver.UserFriendlySessionExpiredMessage,
+                        StringComparison.Ordinal )))
+            {
+                _sessions.InvalidateSyncSession();
+            }
+        }
+
+        throw new UnauthorizedAccessException(
+            OdooBukinistkaSessionResolver.UserFriendlySessionExpiredMessage );
     }
 
     public async Task UpdateListPriceAsync(
@@ -442,29 +501,75 @@ public sealed class OdooProductService
 
         await WithOdooSessionAsync( request, async session =>
         {
-            int? ownerCompanyId = await ResolveKirmaOwnerCompanyIdAsync( session, cancellationToken );
-            if (ownerCompanyId is null or <= 0)
-            {
-                throw new InvalidOperationException(
-                    "У Odoo не знойдзена кампанія Kirma.sh для ўласніка прадукту." );
-            }
-
-            await _client.CallKwAsync(
-                session,
-                "product.product",
-                "write",
-                [
-                    new[] { productId },
-                    new Dictionary<string, object?>
-                    {
-                        ["x_studio_many2many_field_21t_1ipn4f8oc"] =
-                            new object[] { new object[] { 6, 0, new[] { ownerCompanyId.Value } } },
-                    }
-                ],
-                null,
-                cancellationToken );
+            await SetKirmaOwnerCompanyAsync( session, productId, cancellationToken );
             return true;
         }, cancellationToken );
+    }
+
+    /// <summary>
+    /// Set Odoo product owner to Kirma via SyncLogin (Kirma admin accept-assignment).
+    /// </summary>
+    public async Task SetKirmaOwnerCompanyWithSyncSessionAsync(
+        int productId,
+        CancellationToken cancellationToken = default )
+    {
+        if (productId <= 0)
+        {
+            throw new InvalidOperationException( "Некарэктны ідэнтыфікатар прадукта Odoo." );
+        }
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            OdooSession session = await _sessions.ResolveSyncSessionAsync(
+                cancellationToken,
+                forceRefresh: attempt > 0 );
+            try
+            {
+                await SetKirmaOwnerCompanyAsync( session, productId, cancellationToken );
+                return;
+            }
+            catch (UnauthorizedAccessException ex) when (
+                attempt == 0
+                && (OdooBukinistkaSessionResolver.IsSessionExpiredMessage( ex.Message )
+                    || string.Equals(
+                        ex.Message,
+                        OdooBukinistkaSessionResolver.UserFriendlySessionExpiredMessage,
+                        StringComparison.Ordinal )))
+            {
+                _sessions.InvalidateSyncSession();
+            }
+        }
+
+        throw new UnauthorizedAccessException(
+            OdooBukinistkaSessionResolver.UserFriendlySessionExpiredMessage );
+    }
+
+    private async Task SetKirmaOwnerCompanyAsync(
+        OdooSession session,
+        int productId,
+        CancellationToken cancellationToken )
+    {
+        int? ownerCompanyId = await ResolveKirmaOwnerCompanyIdAsync( session, cancellationToken );
+        if (ownerCompanyId is null or <= 0)
+        {
+            throw new InvalidOperationException(
+                "У Odoo не знойдзена кампанія Kirma.sh для ўласніка прадукту." );
+        }
+
+        await _client.CallKwAsync(
+            session,
+            "product.product",
+            "write",
+            [
+                new[] { productId },
+                new Dictionary<string, object?>
+                {
+                    ["x_studio_many2many_field_21t_1ipn4f8oc"] =
+                        new object[] { new object[] { 6, 0, new[] { ownerCompanyId.Value } } },
+                }
+            ],
+            null,
+            cancellationToken );
     }
 
     public sealed record CreateProductFromShopifyInput(
@@ -1898,6 +2003,61 @@ public sealed class OdooProductService
                 if (id > 0 && listPrice > 0m)
                 {
                     result[id] = Math.Round( listPrice, 2, MidpointRounding.AwayFromZero );
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private async Task<Dictionary<int, string>> GetBarcodesByProductIdsAsync(
+        OdooSession session,
+        IReadOnlyCollection<int> productIds,
+        CancellationToken cancellationToken )
+    {
+        Dictionary<int, string> result = new();
+        int[] ids = productIds.Where( id => id > 0 ).Distinct().ToArray();
+        if (ids.Length == 0)
+        {
+            return result;
+        }
+
+        const int batchSize = 200;
+        for (int offset = 0; offset < ids.Length; offset += batchSize)
+        {
+            int[] batch = ids.Skip( offset ).Take( batchSize ).ToArray();
+            object[] domain =
+            [
+                new object[] { "id", "in", batch }
+            ];
+
+            Dictionary<string, object?> kwargs = new()
+            {
+                ["fields"] = new[] { "id", "barcode" },
+                ["limit"] = batch.Length,
+            };
+
+            JsonElement rows = await _client.CallKwAsync(
+                session,
+                "product.product",
+                "search_read",
+                [domain],
+                kwargs,
+                cancellationToken );
+
+            if (rows.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+
+            foreach (JsonElement row in rows.EnumerateArray())
+            {
+                int id = ReadInt( row, "id" );
+                string? barcode = ReadOptionalString( row, "barcode" );
+                string? isbn = NormalizeDigitsOnly( barcode );
+                if (id > 0 && !string.IsNullOrWhiteSpace( isbn ))
+                {
+                    result[id] = isbn;
                 }
             }
         }

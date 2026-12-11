@@ -104,7 +104,8 @@ public class VatReportProfitService
     }
 
     private static bool IsProfitFinanceOutflowKind( FinanceMovement movement ) =>
-        movement.Kind switch
+        movement.IncludeInExpenses
+        && movement.Kind switch
         {
             FinanceMovementKind.Payment => true,
             FinanceMovementKind.OutgoingTransfer => true,

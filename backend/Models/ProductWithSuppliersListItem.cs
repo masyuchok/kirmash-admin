@@ -22,6 +22,8 @@ namespace backend.Models
         public string Barcode { get; set; } = string.Empty;
         public int QuantityInStock { get; set; }
         public decimal SalePrice { get; set; }
+        /// <summary>Variant-specific image when Shopify has one; otherwise empty.</summary>
+        public string ImageUrl { get; set; } = string.Empty;
     }
 
     public class ProductOverpaidLineItem
@@ -52,5 +54,7 @@ namespace backend.Models
         public List<ProductSupplierPriceItem> SupplierPrices { get; set; } = new();
         public List<ProductOverpaidLineItem> OverpaidLines { get; set; } = new();
         public decimal ShopifySalePrice { get; set; }
+        /// <summary>Effective VAT % for the product (override, else latest supply, else 23).</summary>
+        public decimal VatRatePercent { get; set; } = 23m;
     }
 }

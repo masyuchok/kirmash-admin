@@ -188,6 +188,11 @@ public sealed class InvoiceLineItemParser
             return null;
         }
 
+        if (IsJunkProductTitle( title ))
+        {
+            return null;
+        }
+
         decimal? unitGross = null;
         if (amounts.Count >= 1)
         {
@@ -232,5 +237,58 @@ public sealed class InvoiceLineItemParser
             out decimal value )
             ? value
             : null;
+    }
+
+    /// <summary>
+    /// Reject address/footer/total fragments that look like numbered invoice rows
+    /// (e.g. "31-139, Kraków", "270287 (PLN)").
+    /// </summary>
+    internal static bool IsJunkProductTitle( string title )
+    {
+        string t = (title ?? string.Empty).Trim();
+        if (t.Length < 3)
+        {
+            return true;
+        }
+
+        // Polish postal code + optional city: 31-139, Kraków
+        if (Regex.IsMatch(
+                t,
+                @"^\d{2}-\d{3}\b",
+                RegexOptions.CultureInvariant ))
+        {
+            return true;
+        }
+
+        // Bare amount / currency residue: 270287 (PLN), 1 234,56 zł
+        if (Regex.IsMatch(
+                t,
+                @"^[\d\s.,]+(?:\((?:PLN|EUR|USD|zł|zl)\)|(?:PLN|EUR|USD|zł|zl))?$",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant ))
+        {
+            return true;
+        }
+
+        // Almost no letters → not a product/book name.
+        int letterCount = t.Count( char.IsLetter );
+        if (letterCount < 3)
+        {
+            return true;
+        }
+
+        // Common invoice address / bank / meta noise.
+        if (Regex.IsMatch(
+                t,
+                @"\b(ul\.|ulica|al\.|os\.|NIP|REGON|PKO|IBAN|SWIFT|BIC|Kraków|Warszawa|Wrocław|Gdańsk|Poznań)\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant )
+            && letterCount < 24
+            && !Regex.IsMatch( t, @"[а-яёіў]", RegexOptions.IgnoreCase ))
+        {
+            // Short Latin lines with address/city tokens are almost never book titles
+            // on Belarusian/Polish book invoices (titles usually have author/name).
+            return true;
+        }
+
+        return false;
     }
 }

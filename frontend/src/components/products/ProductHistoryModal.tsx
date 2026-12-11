@@ -140,6 +140,9 @@ export default function ProductHistoryModal({
   const bukinistkaOffersTotal = history
     ? sumQuantities(history.bukinistkaOffers)
     : 0;
+  const consignmentTotal = history
+    ? sumQuantities(history.consignmentTransfers ?? [])
+    : 0;
   const salesTotal = history ? sumQuantities(history.sales) : 0;
   const paymentsTotal = history ? sumQuantities(history.payments) : 0;
 
@@ -269,6 +272,51 @@ export default function ProductHistoryModal({
                         </div>
                         <span className="tabular-nums font-medium text-gray-900">
                           +{offer.quantity}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+
+              <section>
+                <SectionHeading
+                  title="На рэалізацыю"
+                  total={consignmentTotal}
+                  format="minus"
+                  showTotal={(history.consignmentTransfers ?? []).length > 0}
+                />
+                {(history.consignmentTransfers ?? []).length === 0 ? (
+                  <p className="mt-2 text-sm text-gray-500">
+                    Перадач на рэалізацыю пакуль няма.
+                  </p>
+                ) : (
+                  <ul className="mt-3 divide-y divide-gray-100 rounded-lg border border-gray-100">
+                    {(history.consignmentTransfers ?? []).map((row) => (
+                      <li
+                        key={`${row.transferId}-${row.dateUtc}-${row.quantity}`}
+                        className="flex flex-wrap items-baseline justify-between gap-2 px-3 py-2 text-sm"
+                      >
+                        <div className="space-y-0.5">
+                          <span className="text-gray-700">
+                            {formatDate(row.dateUtc)}
+                            {formatVariantSuffix(row)}
+                          </span>
+                          <div className="text-xs text-gray-600">
+                            <Link
+                              href={`/consignment/${row.transferId}`}
+                              className="text-primary hover:underline"
+                            >
+                              Перадача #{row.transferId}
+                            </Link>
+                            {row.sellerName.trim()
+                              ? ` · ${row.sellerName}`
+                              : null}
+                            {row.decreaseStock ? ' · спісана са склада' : null}
+                          </div>
+                        </div>
+                        <span className="tabular-nums font-medium text-gray-900">
+                          −{row.quantity}
                         </span>
                       </li>
                     ))}

@@ -8,5 +8,7 @@
 
         public List<SupplyProduct> SupplyProducts { get; set; } = new();
         public DateOnly Date {  get; set; }
+        /// <summary>Free-text note shown on the supply form and list.</summary>
+        public string Note { get; set; } = string.Empty;
     }
 }

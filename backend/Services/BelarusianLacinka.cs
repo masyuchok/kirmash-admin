@@ -4,21 +4,9 @@ namespace backend.Services;
 
 /// <summary>
 /// Rough Belarusian Łacinka → Cyrillic for Kamunikat-style product slugs.
-/// Not a full orthography converter — enough to search and prefill forms.
 /// </summary>
 internal static class BelarusianLacinka
 {
-    public static string SlugToPhrase( string slug )
-    {
-        if (string.IsNullOrWhiteSpace( slug ))
-        {
-            return string.Empty;
-        }
-
-        string[] parts = slug.Split( '-', StringSplitOptions.RemoveEmptyEntries );
-        return string.Join( " ", parts.Select( WordToCyrillic ) );
-    }
-
     public static string WordToCyrillic( string latinWord )
     {
         if (string.IsNullOrWhiteSpace( latinWord ))

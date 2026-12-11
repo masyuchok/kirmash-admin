@@ -93,6 +93,7 @@ type SupplyDraftSessionPayload = {
   currentSupplierId: string;
   currentSupplierName: string;
   currentDate: string;
+  currentNote?: string;
 };
 
 const SUPPLY_DRAFT_SESSION_PREFIX = 'kirma.supplyDraft.session.v1:';
@@ -180,6 +181,8 @@ export default function NewSupplyClient({
   const [currentSupplierName, setCurrentSupplierName] =
     useState(initialSupplierName);
   const [currentDate, setCurrentDate] = useState(initialDate);
+  const [currentNote, setCurrentNote] = useState('');
+  const [baselineNote, setBaselineNote] = useState('');
   const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
   const [, setSelectedProducts] = useState<ProductWithSuppliers[]>([]);
   const [productCatalog, setProductCatalog] = useState<ProductWithSuppliers[]>(
@@ -223,6 +226,7 @@ export default function NewSupplyClient({
         currentSupplierId,
         currentSupplierName,
         currentDate,
+        currentNote,
       };
       window.sessionStorage.setItem(
         supplyDraftSessionKey(supplyId),
@@ -399,6 +403,9 @@ export default function NewSupplyClient({
       sessionPayload.currentSupplierName || currentSupplierName
     );
     setCurrentDate(sessionPayload.currentDate || currentDate);
+    if (typeof sessionPayload.currentNote === 'string') {
+      setCurrentNote(sessionPayload.currentNote);
+    }
 
     let cancelled = false;
     fetchProductsWithSuppliers()
@@ -452,6 +459,7 @@ export default function NewSupplyClient({
         setCurrentSupplierId(String(supply.supplierId || ''));
         setCurrentSupplierName(supply.supplierName || '');
         setCurrentDate(supply.date || '');
+        setCurrentNote(supply.note || '');
 
         const productMap = new Map(
           products.map((p) => [p.shopifyProductId, p])
@@ -459,6 +467,7 @@ export default function NewSupplyClient({
         const supplierIdStr = String(supply.supplierId || '');
         const supplierNm = supply.supplierName || '';
         const dateStr = supply.date || '';
+        const noteStr = supply.note || '';
 
         const dbDrafts: SupplyProductDraft[] = supply.products.map((p) =>
           createDraftRowFromSupplyProduct(p, productMap, normalizeVatRateOption)
@@ -467,6 +476,7 @@ export default function NewSupplyClient({
         setBaselineSupplierId(supplierIdStr);
         setBaselineSupplierName(supplierNm);
         setBaselineDate(dateStr);
+        setBaselineNote(noteStr);
         if (sessionPayload) {
           setCurrentSupplierId(
             sessionPayload.currentSupplierId || supplierIdStr
@@ -475,6 +485,9 @@ export default function NewSupplyClient({
             sessionPayload.currentSupplierName || supplierNm
           );
           setCurrentDate(sessionPayload.currentDate || dateStr);
+          if (typeof sessionPayload.currentNote === 'string') {
+            setCurrentNote(sessionPayload.currentNote);
+          }
         }
         // Prefer in-memory drafts over DB for the same productId so returning from the picker
         // does not wipe unsaved edits.
@@ -600,6 +613,10 @@ export default function NewSupplyClient({
               : [],
             supplierPrices: [],
             overpaidLines: [],
+            vatRatePercent:
+              (item.productType ?? 'Кніга').trim().toLowerCase() === 'кніга'
+                ? 5
+                : 23,
           }));
 
         const catalog = [...pendingProducts, ...rows];
@@ -991,6 +1008,7 @@ export default function NewSupplyClient({
     setCurrentSupplierId(baselineSupplierId);
     setCurrentSupplierName(baselineSupplierName);
     setCurrentDate(baselineDate);
+    setCurrentNote(baselineNote);
     setProductDrafts(cloneDrafts(baselineDrafts));
     const allowedProducts = new Set(baselineDrafts.map((r) => r.productId));
     setSelectedProducts((prev) =>
@@ -1072,9 +1090,17 @@ export default function NewSupplyClient({
       const payloadProducts = productDrafts.map((row) => {
         const quantity = Number(row.quantity || 0);
         const isReturnFinalized = row.isReturnFinalized && quantity < 0;
+        const productTitle = [
+          row.productName.trim(),
+          row.variantName.trim() ? `· ${row.variantName.trim()}` : '',
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
         return {
           shopifyProductId: row.productId,
           shopifyVariantId: row.variantId || undefined,
+          productTitle: productTitle || undefined,
           quantity,
           supplierPrice: Number(row.supplierPrice || 0),
           vatRatePercent: Number(row.vatRatePercent || 0),
@@ -1089,6 +1115,7 @@ export default function NewSupplyClient({
         supplyId: supplyId ? Number(supplyId) : undefined,
         supplierId: supplierIdNumber,
         date: currentDate,
+        note: currentNote.trim(),
         products: payloadProducts,
       });
 
@@ -1131,9 +1158,14 @@ export default function NewSupplyClient({
           );
           setProductDrafts(synced);
           setBaselineDrafts(synced);
+          const noteFromDb = (supply.note || '').trim();
+          setCurrentNote(noteFromDb);
+          setBaselineNote(noteFromDb);
         } catch {
           setProductDrafts(savedDrafts);
           setBaselineDrafts(savedDrafts);
+          setBaselineNote(currentNote.trim());
+          setCurrentNote(currentNote.trim());
         }
         setBaselineSupplierId(currentSupplierId);
         setBaselineSupplierName(currentSupplierName);
@@ -1329,13 +1361,20 @@ export default function NewSupplyClient({
       const productName = proposeRow.variantName.trim()
         ? `${formatProductNameWithAuthor(proposeRow.productName, author)} · ${proposeRow.variantName}`
         : displayDraftLabel(proposeRow, author);
+      const variantImage =
+        meta?.variants
+          .find((v) => v.variantId === proposeRow.variantId)
+          ?.imageUrl?.trim() || null;
 
       await createKirmaBukinistkaOffer({
         shopifyProductId: proposeRow.productId,
-        shopifyVariantId: proposeRow.variantId || undefined,
+        shopifyVariantId:
+          proposeRow.variantId ||
+          meta?.variants.find((v) => v.variantId.trim())?.variantId ||
+          undefined,
         productName,
         productAuthor: author || undefined,
-        mainImageUrl: meta?.mainImageUrl ?? null,
+        mainImageUrl: variantImage || meta?.mainImageUrl || null,
         productAdminUrl: meta?.productAdminUrl || undefined,
         supplierName: supplierName.trim() || null,
         quantity,
@@ -1407,6 +1446,18 @@ export default function NewSupplyClient({
               onChange={(e) => setCurrentDate(readFieldValue(e))}
               disabled={saving}
               className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 shadow-sm focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/25 disabled:opacity-60"
+            />
+          </label>
+          <label className="space-y-1 sm:col-span-2">
+            <span className="text-sm font-medium text-gray-900">Нататка</span>
+            <textarea
+              value={currentNote}
+              onChange={(e) => setCurrentNote(e.target.value)}
+              disabled={saving}
+              rows={2}
+              maxLength={2000}
+              placeholder="Кароткі каментар да пастаўкі…"
+              className="w-full resize-y rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 shadow-sm placeholder:text-gray-400 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/25 disabled:opacity-60"
             />
           </label>
         </div>
@@ -1506,6 +1557,12 @@ export default function NewSupplyClient({
                   const titleLabel = row.variantName.trim()
                     ? formatProductNameWithAuthor(row.productName, author)
                     : displayDraftLabel(row, author);
+                  const rowImageUrl =
+                    meta?.variants
+                      .find((v) => v.variantId === row.variantId)
+                      ?.imageUrl?.trim() ||
+                    meta?.mainImageUrl ||
+                    null;
 
                   return (
                     <tr
@@ -1515,16 +1572,16 @@ export default function NewSupplyClient({
                       }`}
                     >
                       <td className="px-4 py-3.5">
-                        {meta?.mainImageUrl ? (
+                        {rowImageUrl ? (
                           <a
-                            href={meta.mainImageUrl}
+                            href={rowImageUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="inline-flex overflow-hidden rounded-md border border-gray-200 bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
                             aria-label={`Адкрыць выяву: ${titleLabel}`}
                           >
                             <img
-                              src={meta.mainImageUrl}
+                              src={rowImageUrl}
                               alt={row.productName}
                               className="h-12 w-8 object-cover object-center"
                               loading="lazy"

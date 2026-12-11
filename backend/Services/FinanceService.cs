@@ -155,6 +155,9 @@ namespace backend.Services
                 Amount = amount,
                 Description = description,
                 MovementDate = movementDate,
+                IncludeInExpenses = kind == FinanceMovementKind.Payment
+                    ? request.IncludeInExpenses
+                    : true,
                 IsFromRecurring = false,
                 CreatedAtUtc = now,
                 UpdatedAtUtc = now
@@ -183,6 +186,9 @@ namespace backend.Services
             row.Amount = amount;
             row.Description = description;
             row.MovementDate = movementDate;
+            row.IncludeInExpenses = kind == FinanceMovementKind.Payment
+                ? request.IncludeInExpenses
+                : true;
             row.UpdatedAtUtc = DateTime.UtcNow;
             await _db.SaveChangesAsync();
             return await ToMovementDtoAsync( row );
@@ -353,6 +359,7 @@ namespace backend.Services
                 Amount = recurring.Amount,
                 Description = recurring.Description,
                 MovementDate = movementDate,
+                IncludeInExpenses = true,
                 IsFromRecurring = true,
                 RecurringExpenseId = recurring.Id,
                 CreatedAtUtc = now,
@@ -553,7 +560,8 @@ namespace backend.Services
             IsFromRecurring = row.IsFromRecurring,
             RecurringExpenseId = row.RecurringExpenseId,
             IsVatAutoPayment = vatLink is not null,
-            IsVatAmountLocked = vatLink?.IsAmountLocked ?? false
+            IsVatAmountLocked = vatLink?.IsAmountLocked ?? false,
+            IncludeInExpenses = row.IncludeInExpenses
         };
 
         private static FinanceRecurringExpenseDto ToRecurringDto( FinanceRecurringExpense row ) => new()

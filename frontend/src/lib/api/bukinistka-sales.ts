@@ -14,8 +14,10 @@ export type BukinistkaPosSale = {
   shopifyVariantId: string;
   quantity: number;
   productName: string;
+  productType: string | null;
   grossUnitCost: number | null;
   supplierName: string | null;
+  isbn: string | null;
   soldAtUtc: string;
   createdAtUtc: string;
 };
@@ -90,8 +92,14 @@ function mapSale(row: Record<string, unknown>): BukinistkaPosSale {
     shopifyVariantId: readString(row.shopifyVariantId, row.shopify_variant_id),
     quantity: readNumber(row.quantity),
     productName: readString(row.productName, row.product_name),
+    productType: readOptionalString(
+      row.productType,
+      row.ProductType,
+      row.product_type
+    ),
     grossUnitCost: readOptionalNumber(row.grossUnitCost, row.gross_unit_cost),
     supplierName: readOptionalString(row.supplierName, row.supplier_name),
+    isbn: readOptionalString(row.isbn, row.Isbn),
     soldAtUtc: readString(row.soldAtUtc, row.sold_at_utc),
     createdAtUtc: readString(row.createdAtUtc, row.created_at_utc),
   };

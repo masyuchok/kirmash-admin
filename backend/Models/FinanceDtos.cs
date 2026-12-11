@@ -29,6 +29,7 @@ namespace backend.Models
         public int? RecurringExpenseId { get; set; }
         public bool IsVatAutoPayment { get; set; }
         public bool IsVatAmountLocked { get; set; }
+        public bool IncludeInExpenses { get; set; } = true;
     }
 
     public class VatPaymentAmountLockRequest
@@ -43,6 +44,7 @@ namespace backend.Models
         public decimal Amount { get; set; }
         public string? Description { get; set; }
         public string? MovementDate { get; set; }
+        public bool IncludeInExpenses { get; set; } = true;
     }
 
     public class FinanceMovementUpdateRequest
@@ -51,6 +53,7 @@ namespace backend.Models
         public decimal Amount { get; set; }
         public string? Description { get; set; }
         public string? MovementDate { get; set; }
+        public bool IncludeInExpenses { get; set; } = true;
     }
 
     public class FinanceRecurringExpenseDto

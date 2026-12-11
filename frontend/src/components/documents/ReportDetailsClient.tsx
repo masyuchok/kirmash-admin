@@ -898,14 +898,15 @@ function syncExpenseAmounts(
   const gross = values.grossAmount;
   const vat = values.vatAmount;
   const net = values.netAmount;
+  // Allow negative corrections: sync whenever the companion field is non-zero.
   if (edited === 'gross') {
-    if (vat > 0)
+    if (vat !== 0)
       return {
         grossAmount: gross,
         vatAmount: vat,
         netAmount: round2(gross - vat),
       };
-    if (net > 0)
+    if (net !== 0)
       return {
         grossAmount: gross,
         vatAmount: round2(gross - net),
@@ -914,23 +915,23 @@ function syncExpenseAmounts(
     return values;
   }
   if (edited === 'vat') {
-    if (gross > 0)
+    if (gross !== 0)
       return {
         grossAmount: gross,
         vatAmount: vat,
         netAmount: round2(gross - vat),
       };
-    if (net > 0)
+    if (net !== 0)
       return { grossAmount: round2(vat + net), vatAmount: vat, netAmount: net };
     return values;
   }
-  if (gross > 0)
+  if (gross !== 0)
     return {
       grossAmount: gross,
       vatAmount: round2(gross - net),
       netAmount: net,
     };
-  if (vat > 0)
+  if (vat !== 0)
     return { grossAmount: round2(vat + net), vatAmount: vat, netAmount: net };
   return values;
 }
@@ -1106,11 +1107,19 @@ export default function ReportDetailsClient({
     useState(false);
   const [polandManualProductSearch, setPolandManualProductSearch] =
     useState('');
+  const [polandManualSelectedListOpen, setPolandManualSelectedListOpen] =
+    useState(false);
+  const [addRowInvoiceFile, setAddRowInvoiceFile] = useState<File | null>(null);
+  const [addRowExtracting, setAddRowExtracting] = useState(false);
+  const [addRowExtractWarning, setAddRowExtractWarning] = useState<
+    string | null
+  >(null);
   const [editBooksRow, setEditBooksRow] =
     useState<VatReportPolandDetailRow | null>(null);
   const [editBooksLines, setEditBooksLines] = useState<
     ExpenseProductLineDraft[]
   >([]);
+  const [editBooksOrderNumber, setEditBooksOrderNumber] = useState('');
   const [editBooksSaving, setEditBooksSaving] = useState(false);
   const [editBooksError, setEditBooksError] = useState<string | null>(null);
   const [editBooksSearch, setEditBooksSearch] = useState('');
@@ -1190,6 +1199,7 @@ export default function ReportDetailsClient({
     grossAmount: 0,
     vatAmount: 0,
     netAmount: 0,
+    comment: '',
   });
   const detailsTableRef = useRef<HTMLTableElement | null>(null);
   const detailsPanelRef = useRef<HTMLDivElement | null>(null);
@@ -1197,6 +1207,7 @@ export default function ReportDetailsClient({
     Record<
       string,
       {
+        orderNumber: string;
         orderDateUtc: string;
         vatRatePercent: number;
         grossAmount: number;
@@ -1927,6 +1938,7 @@ export default function ReportDetailsClient({
   const startEditRow = (
     rowKey: string,
     row: {
+      orderNumber: string;
       orderDateUtc: string;
       vatRatePercent: number;
       grossAmount: number;
@@ -1938,6 +1950,8 @@ export default function ReportDetailsClient({
     setEditedRows((prev) => ({
       ...prev,
       [rowKey]: {
+        orderNumber:
+          row.orderNumber.split(' || ')[0]?.trim() || row.orderNumber,
         orderDateUtc: toDateInputValue(row.orderDateUtc),
         vatRatePercent: row.vatRatePercent,
         grossAmount: row.grossAmount,
@@ -1954,6 +1968,9 @@ export default function ReportDetailsClient({
     setEditBooksError(null);
     setEditBooksSearch('');
     setEditBooksRow(row);
+    setEditBooksOrderNumber(
+      row.orderNumber.split(' || ')[0]?.trim() || row.orderNumber
+    );
     setEditBooksLines(draftsFromPolandRowItems(row));
     if (polandManualProducts.length === 0 && !polandManualProductsLoading) {
       setPolandManualProductsLoading(true);
@@ -1972,6 +1989,7 @@ export default function ReportDetailsClient({
     if (editBooksSaving) return;
     setEditBooksRow(null);
     setEditBooksLines([]);
+    setEditBooksOrderNumber('');
     setEditBooksError(null);
     setEditBooksSearch('');
   };
@@ -2025,6 +2043,11 @@ export default function ReportDetailsClient({
 
   const submitEditBooks = async () => {
     if (!editBooksRow) return;
+    const nextOrderNumber = editBooksOrderNumber.trim();
+    if (!nextOrderNumber) {
+      setEditBooksError('Увядзіце нумар заказа.');
+      return;
+    }
     if (
       editBooksLines.some(
         (line) =>
@@ -2039,6 +2062,7 @@ export default function ReportDetailsClient({
     try {
       await replaceManualVatReportRowItems({
         rowId: editBooksRow.id,
+        orderNumber: nextOrderNumber,
         items: editBooksLines.map((line) => ({
           shopifyProductId: line.shopifyProductId,
           shopifyVariantId: line.shopifyVariantId || undefined,
@@ -2053,6 +2077,7 @@ export default function ReportDetailsClient({
       setData(details);
       setEditBooksRow(null);
       setEditBooksLines([]);
+      setEditBooksOrderNumber('');
     } catch (err: unknown) {
       setEditBooksError(
         err instanceof Error ? err.message : 'Не ўдалося захаваць кнігі.'
@@ -2079,10 +2104,15 @@ export default function ReportDetailsClient({
       grossAmount: 0,
       vatAmount: 0,
       netAmount: 0,
+      comment: '',
     });
     setSelectedSourceIndex('');
     setPolandManualProductLines([]);
     setPolandManualProductSearch('');
+    setPolandManualSelectedListOpen(false);
+    setAddRowInvoiceFile(null);
+    setAddRowExtracting(false);
+    setAddRowExtractWarning(null);
     setAddRowError(null);
   };
 
@@ -2183,10 +2213,229 @@ export default function ReportDetailsClient({
     );
   };
 
+  const normalizeInvoiceMatchText = (value: string): string =>
+    value
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .trim();
+
+  const findPolandManualPickerByExtractedTitle = (
+    title: string,
+    pickerLines: CatalogPickerLine[]
+  ): CatalogPickerLine | null => {
+    const target = normalizeInvoiceMatchText(title);
+    if (!target || pickerLines.length === 0) return null;
+
+    const scored = pickerLines
+      .map((line) => {
+        const full = normalizeInvoiceMatchText(
+          buildExpensePickerLineTitle(line)
+        );
+        const nameOnly = normalizeInvoiceMatchText(line.productName);
+        let score = 0;
+        if (full === target || nameOnly === target) score = 100;
+        else if (full.includes(target) || target.includes(full)) score = 80;
+        else if (nameOnly.includes(target) || target.includes(nameOnly))
+          score = 70;
+        return { line, score };
+      })
+      .filter((row) => row.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    return scored[0]?.line ?? null;
+  };
+
+  const extractAddRowFromInvoice = async () => {
+    if (!addRowInvoiceFile) {
+      setAddRowError('Спачатку выберыце PDF-фактуру.');
+      return;
+    }
+    if (
+      !addRowInvoiceFile.name.toLowerCase().endsWith('.pdf') &&
+      addRowInvoiceFile.type !== 'application/pdf'
+    ) {
+      setAddRowError('Распазнаванне працуе толькі з PDF.');
+      return;
+    }
+
+    setAddRowExtracting(true);
+    setAddRowExtractWarning(null);
+    setAddRowError(null);
+    try {
+      const extracted = await extractVatReportExpenseInvoice(
+        addRowInvoiceFile,
+        {
+          matchFullCatalog: true,
+        }
+      );
+
+      const grossAmount = extracted.grossAmount ?? 0;
+      const vatAmount = extracted.vatAmount ?? 0;
+      const netAmount =
+        extracted.netAmount ??
+        (grossAmount > 0 || vatAmount > 0
+          ? round2(grossAmount - vatAmount)
+          : 0);
+
+      let catalogProducts = polandManualProducts;
+      if (catalogProducts.length === 0) {
+        catalogProducts = await fetchProductsWithSuppliers();
+        setPolandManualProducts(catalogProducts);
+      }
+      const pickerLines = buildCatalogPickerLines(catalogProducts);
+      const pickerByKey = new Map(
+        pickerLines.map((line) => [line.lineKey, line])
+      );
+
+      const matchedLines: ExpenseProductLineDraft[] = [];
+      let unmatchedCount = 0;
+      for (const product of extracted.products) {
+        let pickerLine: CatalogPickerLine | null = null;
+        if (product.shopifyProductId.trim()) {
+          const lineKey = makeSupplyLineKey(
+            product.shopifyProductId,
+            product.shopifyVariantId
+          );
+          pickerLine = pickerByKey.get(lineKey) ?? null;
+          if (!pickerLine) {
+            const byProduct = pickerLines.find(
+              (line) =>
+                normalizeShopifyNumericId(line.shopifyProductId) ===
+                normalizeShopifyNumericId(product.shopifyProductId)
+            );
+            pickerLine = byProduct ?? null;
+          }
+        }
+        if (!pickerLine) {
+          pickerLine = findPolandManualPickerByExtractedTitle(
+            product.catalogProductName || product.title,
+            pickerLines
+          );
+        }
+        if (!pickerLine) {
+          unmatchedCount += 1;
+          continue;
+        }
+
+        const unitGrossPrice =
+          product.unitGrossPrice != null && product.unitGrossPrice > 0
+            ? round2(product.unitGrossPrice)
+            : 0;
+        const vatRatePercent =
+          product.vatRatePercent != null && product.vatRatePercent > 0
+            ? product.vatRatePercent
+            : 23;
+        matchedLines.push({
+          lineKey: pickerLine.lineKey,
+          shopifyProductId: pickerLine.shopifyProductId,
+          shopifyVariantId: pickerLine.shopifyVariantId,
+          productTitle: buildExpensePickerLineTitle(pickerLine),
+          productType:
+            catalogProducts.find(
+              (row) => row.shopifyProductId === pickerLine.shopifyProductId
+            )?.productType ?? '',
+          quantity: Math.max(1, Math.trunc(product.quantity) || 1),
+          unitGrossPrice,
+          vatRatePercent,
+        });
+      }
+
+      // Deduplicate by lineKey (keep first).
+      const uniqueLines: ExpenseProductLineDraft[] = [];
+      const seenKeys = new Set<string>();
+      for (const line of matchedLines) {
+        if (seenKeys.has(line.lineKey)) continue;
+        seenKeys.add(line.lineKey);
+        uniqueLines.push(line);
+      }
+
+      const vatFromProducts = (() => {
+        const rates = uniqueLines
+          .map((line) => line.vatRatePercent)
+          .filter((rate) => rate === 5 || rate === 23);
+        if (rates.length === 0) return null;
+        const fives = rates.filter((rate) => rate === 5).length;
+        return fives >= rates.length - fives ? 5 : 23;
+      })();
+      const vatFromAmounts = (() => {
+        if (grossAmount <= 0 || vatAmount <= 0) return null;
+        const net = grossAmount - vatAmount;
+        if (net <= 0) return null;
+        const rate = (vatAmount / net) * 100;
+        return Math.abs(rate - 5) <= Math.abs(rate - 23) ? 5 : 23;
+      })();
+
+      const nextVatRate = vatFromProducts ?? vatFromAmounts ?? 23;
+      const dateInput = extracted.expenseDateUtc
+        ? toDateInputValue(extracted.expenseDateUtc)
+        : '';
+
+      setAddMode('manual');
+      setSelectedSourceIndex('');
+      setPolandManualProductSearch('');
+      setPolandManualProductLines(uniqueLines);
+      setNewRow((prev) => {
+        const nextGross =
+          grossAmount > 0
+            ? grossAmount
+            : uniqueLines.length > 0
+              ? calcExpenseProductGrossTotal(uniqueLines)
+              : prev.grossAmount;
+        const recalculated = recalcVatAndNet(nextGross, nextVatRate);
+        return {
+          ...prev,
+          orderNumber: extracted.invoiceNumber || prev.orderNumber,
+          orderDateUtc: dateInput || prev.orderDateUtc,
+          vatRatePercent: nextVatRate,
+          grossAmount: nextGross,
+          vatAmount:
+            vatAmount > 0 && grossAmount > 0
+              ? vatAmount
+              : recalculated.vatAmount,
+          netAmount:
+            netAmount > 0 && grossAmount > 0
+              ? netAmount
+              : recalculated.netAmount,
+        };
+      });
+
+      const warnings: string[] = [];
+      const backendWarning = extracted.warning
+        ?.trim()
+        // Add-row flow has no supplier picker — drop that expense-only hint.
+        .replace(
+          /Пастаўшчык не выбраны — тавары не супастаўляліся\.\s*Выберыце пастаўшчыка і націсніце «Распазнаць» яшчэ раз\./gi,
+          ''
+        )
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (backendWarning) warnings.push(backendWarning);
+      if (uniqueLines.length === 0 && extracted.products.length > 0) {
+        warnings.push(
+          'Тавары з фактуры не супалі з каталогам Shopify — абярыце іх уручную.'
+        );
+      } else if (unmatchedCount > 0) {
+        warnings.push(
+          `Не супала тавараў: ${unmatchedCount}. Праверце спіс і дадайце адсутныя ўручную.`
+        );
+      }
+      setAddRowExtractWarning(warnings.length > 0 ? warnings.join(' ') : null);
+    } catch (err: unknown) {
+      setAddRowError(
+        err instanceof Error ? err.message : 'Не ўдалося распазнаць фактуру.'
+      );
+    } finally {
+      setAddRowExtracting(false);
+    }
+  };
+
   const submitAddRow = async () => {
     setAddRowError(null);
     const isManualWithProducts =
       addMode === 'manual' && polandManualProductLines.length > 0;
+    const manualComment = newRow.comment.trim();
     if (isManualWithProducts) {
       if (
         polandManualProductLines.some(
@@ -2212,6 +2461,8 @@ export default function ReportDetailsClient({
               Number(selectedSourceIndex)
             ]?.shopifyOrderId?.trim() || undefined
           : undefined,
+      comment:
+        addMode === 'manual' && manualComment ? manualComment : undefined,
       items: isManualWithProducts
         ? polandManualProductLines.map((line) => ({
             shopifyProductId: line.shopifyProductId,
@@ -2238,8 +2489,10 @@ export default function ReportDetailsClient({
       setAddRowError('Стаўка VAT павінна быць 5 або 23.');
       return;
     }
-    if (addMode === 'manual' && !isManualWithProducts) {
-      setAddRowError('Выберыце хаця б адзін тавар для кастомнага заказа.');
+    if (addMode === 'manual' && !isManualWithProducts && !manualComment) {
+      setAddRowError(
+        'Выберыце тавары або ўвядзіце заметку для заказа без тавараў.'
+      );
       return;
     }
 
@@ -2254,6 +2507,32 @@ export default function ReportDetailsClient({
       const { details, foreignRows } = await loadCombinedDetails(reportId);
       setForeignOrderRows(foreignRows);
       setData(details);
+
+      if (addRowInvoiceFile && payload.orderNumber) {
+        const orderBase = payload.orderNumber.trim().toLowerCase();
+        const created = details.rows
+          .flatMap((summary) => summary.polandRows ?? [])
+          .reverse()
+          .find((row) => {
+            const number = (row.orderNumber || '').trim().toLowerCase();
+            return (
+              number === orderBase ||
+              number.startsWith(`${orderBase} ||`) ||
+              number.includes(orderBase)
+            );
+          });
+        if (created) {
+          try {
+            await uploadVatReportRowInvoice(created.id, addRowInvoiceFile);
+            const refreshed = await loadCombinedDetails(reportId);
+            setForeignOrderRows(refreshed.foreignRows);
+            setData(refreshed.details);
+          } catch {
+            // Row is saved; invoice upload is best-effort.
+          }
+        }
+      }
+
       setAddModalOpen(false);
       resetNewRow();
     } catch (err: unknown) {
@@ -2762,15 +3041,15 @@ export default function ReportDetailsClient({
       setError('Выберыце тып расходу.');
       return;
     }
-    if (
-      newExpense.grossAmount < 0 ||
-      newExpense.vatAmount < 0 ||
-      newExpense.netAmount < 0
-    ) {
-      setError('Сумы не могуць быць адмоўнымі.');
-      return;
-    }
     if (isSupplierPaymentExpense) {
+      if (
+        newExpense.grossAmount < 0 ||
+        newExpense.vatAmount < 0 ||
+        newExpense.netAmount < 0
+      ) {
+        setError('Сумы не могуць быць адмоўнымі.');
+        return;
+      }
       if (expenseProductLines.length === 0) {
         setError('Дадайце хаця б адзін тавар з колькасцю.');
         return;
@@ -2793,9 +3072,9 @@ export default function ReportDetailsClient({
         return;
       }
     } else if (
-      newExpense.grossAmount <= 0 &&
-      newExpense.vatAmount <= 0 &&
-      newExpense.netAmount <= 0
+      newExpense.grossAmount === 0 &&
+      newExpense.vatAmount === 0 &&
+      newExpense.netAmount === 0
     ) {
       setError('Увядзіце хаця б адну суму.');
       return;
@@ -3685,6 +3964,7 @@ export default function ReportDetailsClient({
       grossAmount: option.grossAmount,
       vatAmount: option.vatAmount,
       netAmount: option.netAmount,
+      comment: '',
     });
   }, [addModalOpen, addMode, selectedSourceIndex, sourceOrderOptions]);
 
@@ -4417,26 +4697,74 @@ export default function ReportDetailsClient({
                                 className="px-4 py-3"
                                 data-pdf-order-number="true"
                               >
-                                <div className="inline-flex items-center gap-2">
-                                  <span
-                                    data-pdf-order-value="true"
-                                    className={
-                                      excludedFromPdf && !hasInvoice
-                                        ? 'line-through'
-                                        : undefined
-                                    }
-                                  >
-                                    {row.orderNumber}
-                                  </span>
-                                  {hasInvoice && (
-                                    <span className="rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white">
-                                      Фактура загружана
-                                    </span>
-                                  )}
-                                  {excludedFromPdf && !hasInvoice && (
-                                    <span className="rounded-full bg-amber-500 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white">
-                                      Не ў PDF
-                                    </span>
+                                <div className="inline-flex flex-col gap-1">
+                                  <div className="inline-flex items-center gap-2">
+                                    {isEditing ? (
+                                      <input
+                                        type="text"
+                                        value={
+                                          edited?.orderNumber ??
+                                          row.orderNumber
+                                            .split(' || ')[0]
+                                            ?.trim() ??
+                                          row.orderNumber
+                                        }
+                                        onChange={(e) => {
+                                          const value = e.target.value;
+                                          setEditedRows((prev) => ({
+                                            ...prev,
+                                            [rowKey]: {
+                                              ...(prev[rowKey] ?? {
+                                                orderNumber:
+                                                  row.orderNumber
+                                                    .split(' || ')[0]
+                                                    ?.trim() || row.orderNumber,
+                                                orderDateUtc: toDateInputValue(
+                                                  row.orderDateUtc
+                                                ),
+                                                vatRatePercent:
+                                                  row.vatRatePercent,
+                                                grossAmount: row.grossAmount,
+                                                vatAmount: row.vatAmount,
+                                                netAmount: row.netAmount,
+                                              }),
+                                              orderNumber: value,
+                                            },
+                                          }));
+                                        }}
+                                        className="min-w-[8rem] max-w-[14rem] rounded-md border border-gray-200 px-2 py-1 text-sm"
+                                        aria-label="Нумар заказа"
+                                      />
+                                    ) : (
+                                      <span
+                                        data-pdf-order-value="true"
+                                        className={
+                                          excludedFromPdf && !hasInvoice
+                                            ? 'line-through'
+                                            : undefined
+                                        }
+                                      >
+                                        {row.orderNumber}
+                                      </span>
+                                    )}
+                                    {hasInvoice && (
+                                      <span className="rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white">
+                                        Фактура загружана
+                                      </span>
+                                    )}
+                                    {excludedFromPdf && !hasInvoice && (
+                                      <span className="rounded-full bg-amber-500 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white">
+                                        Не ў PDF
+                                      </span>
+                                    )}
+                                  </div>
+                                  {row.comment?.trim() && (
+                                    <div
+                                      className="text-xs text-gray-500"
+                                      title={row.comment}
+                                    >
+                                      {row.comment}
+                                    </div>
                                   )}
                                 </div>
                               </td>
@@ -4455,6 +4783,10 @@ export default function ReportDetailsClient({
                                       setEditedRows((prev) => ({
                                         ...(() => {
                                           const base = prev[rowKey] ?? {
+                                            orderNumber:
+                                              row.orderNumber
+                                                .split(' || ')[0]
+                                                ?.trim() || row.orderNumber,
                                             orderDateUtc: toDateInputValue(
                                               row.orderDateUtc
                                             ),
@@ -4501,6 +4833,10 @@ export default function ReportDetailsClient({
                                       setEditedRows((prev) => ({
                                         ...(() => {
                                           const base = prev[rowKey] ?? {
+                                            orderNumber:
+                                              row.orderNumber
+                                                .split(' || ')[0]
+                                                ?.trim() || row.orderNumber,
                                             orderDateUtc: toDateInputValue(
                                               row.orderDateUtc
                                             ),
@@ -4543,6 +4879,10 @@ export default function ReportDetailsClient({
                                         ...prev,
                                         [rowKey]: {
                                           ...(prev[rowKey] ?? {
+                                            orderNumber:
+                                              row.orderNumber
+                                                .split(' || ')[0]
+                                                ?.trim() || row.orderNumber,
                                             orderDateUtc: toDateInputValue(
                                               row.orderDateUtc
                                             ),
@@ -4573,6 +4913,10 @@ export default function ReportDetailsClient({
                                         ...prev,
                                         [rowKey]: {
                                           ...(prev[rowKey] ?? {
+                                            orderNumber:
+                                              row.orderNumber
+                                                .split(' || ')[0]
+                                                ?.trim() || row.orderNumber,
                                             orderDateUtc: toDateInputValue(
                                               row.orderDateUtc
                                             ),
@@ -4650,6 +4994,8 @@ export default function ReportDetailsClient({
                                               netAmount: edited.netAmount,
                                               shippingGrossAmount:
                                                 edited.shippingGrossAmount,
+                                              orderNumber:
+                                                edited.orderNumber.trim(),
                                             });
                                             const { details, foreignRows } =
                                               await loadCombinedDetails(
@@ -4669,6 +5015,7 @@ export default function ReportDetailsClient({
                                         setEditingRowKey(null);
                                       } else {
                                         startEditRow(rowKey, {
+                                          orderNumber: row.orderNumber,
                                           orderDateUtc: row.orderDateUtc,
                                           vatRatePercent: row.vatRatePercent,
                                           grossAmount: row.grossAmount,
@@ -4763,7 +5110,8 @@ export default function ReportDetailsClient({
                           );
                         })()}
                         {expandedPolandRowId === row.id &&
-                          row.items.length > 0 && (
+                          (row.items.length > 0 ||
+                            Boolean(row.comment?.trim())) && (
                             <tr
                               className="bg-gray-50/50"
                               data-pdf-skip-row="true"
@@ -4772,17 +5120,28 @@ export default function ReportDetailsClient({
                                 className="px-4 py-2 text-xs text-gray-500"
                                 colSpan={8}
                               >
-                                {row.items.map((item, itemIdx) => (
-                                  <div
-                                    key={`${item.productTitle}-${itemIdx}`}
-                                    className="py-0.5"
-                                  >
-                                    {item.productTitle} · qty {item.quantity} ·
-                                    type: {item.productType || '—'} · VAT{' '}
-                                    {formatAmount(item.assignedVatRatePercent)}%
-                                    · reason: {item.assignmentReason}
+                                {row.comment?.trim() && (
+                                  <div className="py-0.5 text-gray-700">
+                                    Заметка: {row.comment}
                                   </div>
-                                ))}
+                                )}
+                                {row.items.length === 0 ? (
+                                  <div className="py-0.5">Без тавараў</div>
+                                ) : (
+                                  row.items.map((item, itemIdx) => (
+                                    <div
+                                      key={`${item.productTitle}-${itemIdx}`}
+                                      className="py-0.5"
+                                    >
+                                      {item.productTitle} · qty {item.quantity}{' '}
+                                      · type: {item.productType || '—'} · VAT{' '}
+                                      {formatAmount(
+                                        item.assignedVatRatePercent
+                                      )}
+                                      % · reason: {item.assignmentReason}
+                                    </div>
+                                  ))
+                                )}
                               </td>
                             </tr>
                           )}
@@ -5044,6 +5403,11 @@ export default function ReportDetailsClient({
                                                     const base = prev[
                                                       rowKey
                                                     ] ?? {
+                                                      orderNumber:
+                                                        group.orderNumber
+                                                          .split(' || ')[0]
+                                                          ?.trim() ||
+                                                        group.orderNumber,
                                                       orderDateUtc:
                                                         toDateInputValue(
                                                           group.orderDateUtc
@@ -5108,6 +5472,11 @@ export default function ReportDetailsClient({
                                                     const base = prev[
                                                       rowKey
                                                     ] ?? {
+                                                      orderNumber:
+                                                        group.orderNumber
+                                                          .split(' || ')[0]
+                                                          ?.trim() ||
+                                                        group.orderNumber,
                                                       orderDateUtc:
                                                         toDateInputValue(
                                                           group.orderDateUtc
@@ -5179,6 +5548,11 @@ export default function ReportDetailsClient({
                                                         const base = prev[
                                                           rowKey
                                                         ] ?? {
+                                                          orderNumber:
+                                                            group.orderNumber
+                                                              .split(' || ')[0]
+                                                              ?.trim() ||
+                                                            group.orderNumber,
                                                           orderDateUtc:
                                                             toDateInputValue(
                                                               group.orderDateUtc
@@ -5237,6 +5611,11 @@ export default function ReportDetailsClient({
                                                       const base = prev[
                                                         rowKey
                                                       ] ?? {
+                                                        orderNumber:
+                                                          group.orderNumber
+                                                            .split(' || ')[0]
+                                                            ?.trim() ||
+                                                          group.orderNumber,
                                                         orderDateUtc:
                                                           toDateInputValue(
                                                             group.orderDateUtc
@@ -5322,6 +5701,8 @@ export default function ReportDetailsClient({
                                                         shippingGrossAmount:
                                                           changed.shippingGrossAmount ??
                                                           group.shippingGrossAmount,
+                                                        orderNumber:
+                                                          changed.orderNumber.trim(),
                                                       });
                                                       const {
                                                         details,
@@ -5345,6 +5726,8 @@ export default function ReportDetailsClient({
                                                     setEditingRowKey(null);
                                                   } else {
                                                     startEditRow(rowKey, {
+                                                      orderNumber:
+                                                        group.orderNumber,
                                                       orderDateUtc:
                                                         group.orderDateUtc,
                                                       vatRatePercent:
@@ -6054,6 +6437,7 @@ export default function ReportDetailsClient({
                       setAddMode('select');
                       setPolandManualProductLines([]);
                       setPolandManualProductSearch('');
+                      setPolandManualSelectedListOpen(false);
                       setAddRowError(null);
                     }}
                     className={`rounded-md px-3 py-1 ${addMode === 'select' ? 'bg-primary text-white' : 'text-gray-700 hover:bg-gray-50'}`}
@@ -6287,14 +6671,83 @@ export default function ReportDetailsClient({
 
                 {addMode === 'manual' && (
                   <div className="space-y-2">
+                    <div className="space-y-1.5">
+                      <span className="text-sm font-medium text-gray-700">
+                        Фактура
+                      </span>
+                      <div className="flex flex-wrap items-center gap-3 rounded-lg border border-gray-200 bg-white px-3 py-2">
+                        <label className="cursor-pointer rounded-md bg-gray-100 px-2 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-200">
+                          Выберыце файл
+                          <input
+                            type="file"
+                            accept=".pdf,application/pdf"
+                            onChange={(e) => {
+                              setAddRowInvoiceFile(e.target.files?.[0] ?? null);
+                              setAddRowExtractWarning(null);
+                            }}
+                            disabled={addingRow || addRowExtracting}
+                            className="hidden"
+                          />
+                        </label>
+                        <span className="min-w-0 flex-1 truncate text-sm text-gray-500">
+                          {addRowInvoiceFile?.name ?? 'Файл не выбраны'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void extractAddRowFromInvoice()}
+                          disabled={
+                            addingRow ||
+                            addRowExtracting ||
+                            !addRowInvoiceFile ||
+                            polandManualProductsLoading
+                          }
+                          className="inline-flex items-center justify-center rounded-md border border-primary/30 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary transition hover:bg-primary/15 disabled:cursor-not-allowed disabled:opacity-40"
+                          title="Распазнаць палі з PDF праз AI"
+                        >
+                          {addRowExtracting ? 'Распазнаём…' : 'Распазнаць'}
+                        </button>
+                      </div>
+                      <p className="text-xs text-gray-500">
+                        PDF-фактура: нумар, дата, сумы і тавары падцягнуцца ў
+                        форму. Пасля дадання файл захаваецца ў радку.
+                      </p>
+                      {addRowExtractWarning && (
+                        <p className="text-xs text-amber-700">
+                          {addRowExtractWarning}
+                        </p>
+                      )}
+                    </div>
+                    <label className="block space-y-1.5">
+                      <span className="text-sm font-medium text-gray-700">
+                        Заметка
+                      </span>
+                      <textarea
+                        value={newRow.comment}
+                        onChange={(e) => {
+                          const comment = e.target.value;
+                          setNewRow((prev) => ({ ...prev, comment }));
+                        }}
+                        rows={2}
+                        maxLength={1024}
+                        disabled={addingRow || addRowExtracting}
+                        placeholder="Абавязковая, калі тавары не выбраны"
+                        className="w-full resize-y rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-800 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
+                      />
+                    </label>
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-sm font-medium text-gray-700">
                         Тавары
                       </span>
                       {polandManualProductLines.length > 0 && (
-                        <span className="text-xs text-gray-500">
-                          Выбрана: {polandManualProductLines.length}
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setPolandManualSelectedListOpen(true)}
+                          disabled={addingRow || addRowExtracting}
+                          className="text-xs font-medium text-primary hover:underline disabled:opacity-50"
+                        >
+                          Выбрана: {polandManualProductLines.length} —
+                          прагледзець
+                        </button>
                       )}
                     </div>
                     <input
@@ -6304,7 +6757,7 @@ export default function ReportDetailsClient({
                         setPolandManualProductSearch(e.target.value)
                       }
                       placeholder="Пошук тавару..."
-                      disabled={addingRow}
+                      disabled={addingRow || addRowExtracting}
                       className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-800 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
                     />
                     <div className="max-h-48 overflow-y-auto rounded-lg border border-gray-200">
@@ -6410,7 +6863,7 @@ export default function ReportDetailsClient({
               <button
                 type="button"
                 onClick={() => setAddModalOpen(false)}
-                disabled={addingRow}
+                disabled={addingRow || addRowExtracting}
                 className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 transition hover:bg-gray-50 disabled:opacity-60"
               >
                 Адмена
@@ -6420,10 +6873,12 @@ export default function ReportDetailsClient({
                 onClick={submitAddRow}
                 disabled={
                   addingRow ||
+                  addRowExtracting ||
                   (addMode === 'select' &&
                     (!selectedSourceIndex || sourceOrdersLoading)) ||
                   (addMode === 'manual' &&
-                    polandManualProductLines.length === 0)
+                    polandManualProductLines.length === 0 &&
+                    !newRow.comment.trim())
                 }
                 className="inline-flex min-w-24 items-center justify-center rounded-lg border border-primary bg-primary px-3 py-1.5 text-sm font-medium text-white transition hover:bg-primary/90 disabled:opacity-60"
               >
@@ -6432,6 +6887,130 @@ export default function ReportDetailsClient({
                 ) : (
                   'Дадаць'
                 )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {addModalOpen && polandManualSelectedListOpen && (
+        <div className="fixed inset-0 z-[90] flex items-end justify-center overflow-y-auto bg-black/50 p-3 sm:items-center sm:p-4">
+          <div className="my-auto flex max-h-[min(820px,calc(100dvh-1.5rem))] w-full max-w-3xl min-h-0 flex-col overflow-hidden rounded-xl border border-gray-200 bg-white shadow-xl">
+            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-gray-100 px-4 py-3 sm:px-5">
+              <div>
+                <div className="text-base font-semibold text-gray-900">
+                  Выбраныя тавары
+                </div>
+                <div className="mt-0.5 text-xs text-gray-500">
+                  {polandManualProductLines.length} паз. · сума брута{' '}
+                  {formatAmount(polandManualProductGrossTotal)}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPolandManualSelectedListOpen(false)}
+                className="rounded-lg border border-gray-200 px-2.5 py-1 text-sm text-gray-700 hover:bg-gray-50"
+              >
+                Закрыць
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+              {polandManualProductLines.length === 0 ? (
+                <div className="px-4 py-8 text-center text-sm text-gray-500">
+                  Няма выбраных тавараў.
+                </div>
+              ) : (
+                <div className="divide-y divide-gray-100">
+                  {polandManualProductLines.map((line, index) => {
+                    const lineGross = round2(
+                      line.unitGrossPrice * line.quantity
+                    );
+                    return (
+                      <div
+                        key={line.lineKey}
+                        className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-start sm:gap-3 sm:px-5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs text-gray-400">
+                            {index + 1}.
+                          </div>
+                          <div className="text-sm font-medium text-gray-900">
+                            {line.productTitle}
+                          </div>
+                          <div className="mt-0.5 text-xs text-gray-500">
+                            VAT {formatAmount(line.vatRatePercent)}% · радок{' '}
+                            {formatAmount(lineGross)}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
+                          <label className="inline-flex items-center gap-1.5 text-xs text-gray-600">
+                            <span>Кол.</span>
+                            <input
+                              type="number"
+                              min="1"
+                              step="1"
+                              value={line.quantity}
+                              disabled={addingRow}
+                              onChange={(e) =>
+                                updatePolandManualProductQuantity(
+                                  line.lineKey,
+                                  Number(e.target.value)
+                                )
+                              }
+                              className="w-16 rounded-md border border-gray-200 bg-white px-2 py-1 text-sm text-gray-800 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
+                            />
+                          </label>
+                          <label className="inline-flex items-center gap-1.5 text-xs text-gray-600">
+                            <span>Брута</span>
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              value={line.unitGrossPrice || ''}
+                              disabled={addingRow}
+                              onChange={(e) =>
+                                updatePolandManualProductUnitPrice(
+                                  line.lineKey,
+                                  Number(e.target.value)
+                                )
+                              }
+                              className="w-24 rounded-md border border-gray-200 bg-white px-2 py-1 text-sm text-gray-800 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPolandManualProductLines((prev) =>
+                                prev.filter(
+                                  (item) => item.lineKey !== line.lineKey
+                                )
+                              )
+                            }
+                            disabled={addingRow}
+                            className="rounded-md border border-gray-200 px-2 py-1 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50"
+                          >
+                            Прыбраць
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-gray-100 px-4 py-3 sm:px-5">
+              <div className="text-sm text-gray-700">
+                Разам брута:{' '}
+                <span className="font-semibold text-gray-900">
+                  {formatAmount(polandManualProductGrossTotal)}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPolandManualSelectedListOpen(false)}
+                className="rounded-lg bg-primary px-3 py-1.5 text-sm font-medium text-white hover:bg-primary/90"
+              >
+                Гатова
               </button>
             </div>
           </div>
@@ -6820,6 +7399,9 @@ export default function ReportDetailsClient({
                           round2(newCashSale.quantity * newCashSale.unitPrice)
                         )}
                       </span>
+                      . Shopify спішацца адразу; Odoo Букіністкі — толькі калі
+                      па тавары ёсць прынятая прапанова з «Sync пры продажы» і
+                      яшчэ ёсць астатак.
                     </div>
                   )}
               </div>
@@ -7318,8 +7900,9 @@ export default function ReportDetailsClient({
                       <input
                         type="number"
                         step="0.01"
-                        min="0"
-                        value={newExpense.netAmount || ''}
+                        value={
+                          newExpense.netAmount === 0 ? '' : newExpense.netAmount
+                        }
                         onChange={(e) => {
                           const netAmount = Number(e.target.value) || 0;
                           setNewExpense((prev) => ({
@@ -7344,8 +7927,9 @@ export default function ReportDetailsClient({
                       <input
                         type="number"
                         step="0.01"
-                        min="0"
-                        value={newExpense.vatAmount || ''}
+                        value={
+                          newExpense.vatAmount === 0 ? '' : newExpense.vatAmount
+                        }
                         onChange={(e) => {
                           const vatAmount = Number(e.target.value) || 0;
                           setNewExpense((prev) => ({
@@ -7370,8 +7954,11 @@ export default function ReportDetailsClient({
                       <input
                         type="number"
                         step="0.01"
-                        min="0"
-                        value={newExpense.grossAmount || ''}
+                        value={
+                          newExpense.grossAmount === 0
+                            ? ''
+                            : newExpense.grossAmount
+                        }
                         onChange={(e) => {
                           const grossAmount = Number(e.target.value) || 0;
                           setNewExpense((prev) => ({
@@ -7388,6 +7975,9 @@ export default function ReportDetailsClient({
                         }}
                         className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-800 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
                       />
+                      <span className="text-xs text-gray-500">
+                        Для карэкцыі можна ўвесці адмоўную суму.
+                      </span>
                     </label>
                   </>
                 )}
@@ -7828,9 +8418,7 @@ export default function ReportDetailsClient({
                   Рэдагаваць кнігі
                 </h2>
                 <p className="mt-1 text-sm text-gray-500">
-                  {editBooksRow.orderNumber.split(' || ')[0]?.trim() ||
-                    editBooksRow.orderNumber}{' '}
-                  · дадайце або выдаліце тавары
+                  Дадайце або выдаліце тавары, пры патрэбе змяніце нумар заказа
                 </p>
               </div>
               <button
@@ -7850,6 +8438,20 @@ export default function ReportDetailsClient({
                   {editBooksError}
                 </div>
               ) : null}
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-semibold uppercase tracking-wide text-gray-500">
+                  Нумар заказа
+                </span>
+                <input
+                  type="text"
+                  value={editBooksOrderNumber}
+                  disabled={editBooksSaving}
+                  onChange={(e) => setEditBooksOrderNumber(e.target.value)}
+                  className="w-full rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-900 shadow-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20 disabled:opacity-50"
+                  placeholder="Напрыклад, 12/08/2026-23"
+                />
+              </label>
 
               {editBooksLines.length > 0 ? (
                 <div className="space-y-2 rounded-lg border border-gray-200 p-3">

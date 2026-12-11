@@ -138,6 +138,7 @@ public class VatReportFinanceSyncService
             FinanceMovement movement = link.FinanceMovement;
             movement.PersonId = personId;
             movement.Kind = FinanceMovementKind.Payment;
+            movement.IncludeInExpenses = true;
             if (!link.IsAmountLocked)
             {
                 movement.Amount = totalVat;
@@ -156,6 +157,7 @@ public class VatReportFinanceSyncService
             Amount = totalVat,
             Description = description,
             MovementDate = movementDate,
+            IncludeInExpenses = true,
             IsFromRecurring = false,
             CreatedAtUtc = now,
             UpdatedAtUtc = now

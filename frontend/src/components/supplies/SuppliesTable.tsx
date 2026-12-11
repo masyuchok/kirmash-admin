@@ -351,8 +351,15 @@ export default function SuppliesTable({
                                     className="cursor-pointer transition-colors hover:bg-primary/10"
                                     onClick={() => onOpenSupply(row)}
                                   >
-                                    <td className="whitespace-nowrap px-4 py-3 font-medium text-gray-900">
-                                      {row.supplierName}
+                                    <td className="px-4 py-3 font-medium text-gray-900">
+                                      <div className="whitespace-nowrap">
+                                        {row.supplierName}
+                                      </div>
+                                      {row.note.trim() ? (
+                                        <div className="mt-0.5 line-clamp-2 text-xs font-normal text-gray-500">
+                                          {row.note.trim()}
+                                        </div>
+                                      ) : null}
                                     </td>
                                     <td className="whitespace-nowrap px-4 py-3 tabular-nums text-gray-600">
                                       {formatSupplyDay(row.date)}

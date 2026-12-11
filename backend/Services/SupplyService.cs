@@ -47,7 +47,8 @@ public class SupplyService
                     SupplierName = s.Supplier.Name,
                     Date = s.Date,
                     ProductNumber = s.SupplyProducts.Count,
-                    TotalQuantity = s.SupplyProducts.Sum( p => p.Quantity )
+                    TotalQuantity = s.SupplyProducts.Sum( p => p.Quantity ),
+                    Note = s.Note ?? string.Empty,
                 })
                 .OrderBy(s => s.Date)
                 .ToListAsync();
@@ -64,6 +65,7 @@ public class SupplyService
                     SupplierId = s.SupplierId,
                     SupplierName = s.Supplier.Name,
                     Date = s.Date,
+                    Note = s.Note ?? string.Empty,
                     Products = s.SupplyProducts
                         .Select( p => new SupplyDetailsProductItem
                         {
@@ -160,6 +162,7 @@ public class SupplyService
 
                 supply.SupplierId = request.SupplierId;
                 supply.Date = request.Date;
+                supply.Note = NormalizeSupplyNote( request.Note );
                 supply.SupplyProducts.Clear();
             }
             else
@@ -168,6 +171,7 @@ public class SupplyService
                 {
                     SupplierId = request.SupplierId,
                     Date = request.Date,
+                    Note = NormalizeSupplyNote( request.Note ),
                 };
                 _db.Supplies.Add( supply );
             }
@@ -242,6 +246,7 @@ public class SupplyService
                 {
                     ShopifyProductId = item.ShopifyProductId.Trim(),
                     ShopifyVariantId = (item.ShopifyVariantId ?? string.Empty).Trim(),
+                    ProductTitle = (item.ProductTitle ?? string.Empty).Trim(),
                     Quantity = item.Quantity,
                     SupplierPrice = item.SupplierPrice,
                     VatRatePercent = item.VatRatePercent,
@@ -294,6 +299,17 @@ public class SupplyService
                 Warning = syncWarning,
                 InventoryUpdates = updates
             };
+    }
+
+    private static string NormalizeSupplyNote( string? note )
+    {
+        string trimmed = (note ?? string.Empty).Trim();
+        if (trimmed.Length <= 2000)
+        {
+            return trimmed;
+        }
+
+        return trimmed[..2000];
     }
 
     private static string BuildShopifySyncKey( string shopifyProductId, string? shopifyVariantId )
@@ -377,17 +393,18 @@ public class SupplyService
 
     public async Task<List<SupplyCatalogProductItem>> GetCatalogProductsAsync( int? supplierId )
     {
-        Dictionary<string, string> productNames = await BuildProductNamesAsync();
         if (supplierId.HasValue && supplierId.Value > 0)
         {
             Dictionary<string, (decimal GrossUnitPrice, decimal VatRatePercent)> inventoryPricing =
                 await _inventoryService.GetExpenseCatalogPricingAsync( supplierId.Value );
+            Dictionary<string, string> supplierNames = await BuildProductNamesAsync(
+                inventoryPricing.Keys.Select( key => ParseShopifySyncKey( key ).ProductId ) );
 
             return inventoryPricing
                 .Select( entry =>
                 {
                     (string productId, string variantId) = ParseShopifySyncKey( entry.Key );
-                    productNames.TryGetValue( productId, out string? productName );
+                    supplierNames.TryGetValue( productId, out string? productName );
                     return new SupplyCatalogProductItem
                     {
                         ShopifyProductId = productId,
@@ -421,6 +438,16 @@ public class SupplyService
             } )
             .ToListAsync();
 
+        Dictionary<string, string> productNames = await BuildProductNamesAsync(
+            rows.Select( row => row.ShopifyProductId ) );
+
+        Dictionary<string, decimal> productVatOverrides = await _db.ProductVatRates
+            .AsNoTracking()
+            .ToDictionaryAsync(
+                x => ShopifyIds.NormalizeProductId( x.ShopifyProductId ),
+                x => x.VatRatePercent == 5m ? 5m : 23m,
+                StringComparer.OrdinalIgnoreCase );
+
         return rows
             .Select( row =>
             {
@@ -452,12 +479,16 @@ public class SupplyService
                     .ThenByDescending( x => x.SupplyId )
                     .FirstOrDefault();
                 productNames.TryGetValue( latestOverall.ProductId, out string? productName );
+                decimal supplyVat = latestWithPrice?.VatRatePercent ?? latestOverall.VatRatePercent;
+                decimal vatRate = productVatOverrides.TryGetValue( latestOverall.ProductId, out decimal overrideVat )
+                    ? overrideVat
+                    : supplyVat;
                 return new SupplyCatalogProductItem
                 {
                     ShopifyProductId = latestOverall.ProductId,
                     ShopifyVariantId = latestOverall.VariantId,
                     ProductName = string.IsNullOrWhiteSpace( productName ) ? latestOverall.ProductId : productName,
-                    VatRatePercent = latestWithPrice?.VatRatePercent ?? latestOverall.VatRatePercent,
+                    VatRatePercent = vatRate,
                     SupplierPrice = latestWithPrice?.SupplierPrice ?? 0m
                 };
             } )
@@ -465,7 +496,8 @@ public class SupplyService
             .ToList();
     }
 
-    private async Task<Dictionary<string, string>> BuildProductNamesAsync()
+    private async Task<Dictionary<string, string>> BuildProductNamesAsync(
+        IEnumerable<string> shopifyProductIds )
     {
         Dictionary<string, string> names = new( StringComparer.OrdinalIgnoreCase );
 
@@ -504,12 +536,24 @@ public class SupplyService
 
         if (ShopifySessionReader.TryGet( _httpContextAccessor, out ShopifySession? session ))
         {
-            List<ShopifyCatalogProduct> catalogProducts =
-                await _shopifyCatalog.FetchAllProductsAsync( session.Shop, session.AccessToken );
-            foreach (ShopifyCatalogProduct product in catalogProducts)
+            List<string> missingIds = shopifyProductIds
+                .Select( ShopifyIds.NormalizeProductId )
+                .Where( id => !string.IsNullOrWhiteSpace( id ) && !names.ContainsKey( id ) )
+                .Distinct( StringComparer.OrdinalIgnoreCase )
+                .ToList();
+            if (missingIds.Count > 0)
             {
-                if (string.IsNullOrWhiteSpace( product.ProductId ) || string.IsNullOrWhiteSpace( product.Title )) continue;
-                names[product.ProductId] = product.Title.Trim();
+                Dictionary<string, string> titles = await _shopifyCatalog.FetchProductTitlesByIdsAsync(
+                    session.Shop,
+                    session.AccessToken,
+                    missingIds );
+                foreach ((string productId, string title) in titles)
+                {
+                    if (!string.IsNullOrWhiteSpace( productId ) && !string.IsNullOrWhiteSpace( title ))
+                    {
+                        names[productId] = title.Trim();
+                    }
+                }
             }
         }
 

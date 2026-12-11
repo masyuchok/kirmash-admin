@@ -409,6 +409,35 @@ public sealed class GroqInvoiceExtractionService
             AssignCatalogMatch( product, best );
             usedKeys.Add( CatalogKey( best.ShopifyProductId, best.ShopifyVariantId ) );
         }
+
+        // Last resort: unique supplier unit price match for still-unmatched lines.
+        foreach (VatReportExpenseInvoiceExtractProduct product in result.Products)
+        {
+            if (!string.IsNullOrWhiteSpace( product.ShopifyProductId ))
+            {
+                continue;
+            }
+
+            if (product.UnitGrossPrice is null or <= 0)
+            {
+                continue;
+            }
+
+            decimal price = Math.Round( product.UnitGrossPrice.Value, 2, MidpointRounding.AwayFromZero );
+            List<InvoiceCatalogMatchCandidate> priceHits = catalog
+                .Where( c =>
+                    !usedKeys.Contains( CatalogKey( c.ShopifyProductId, c.ShopifyVariantId ) )
+                    && c.SupplierPrice > 0
+                    && Math.Abs( Math.Round( c.SupplierPrice, 2, MidpointRounding.AwayFromZero ) - price ) <= 0.02m )
+                .ToList();
+            if (priceHits.Count != 1)
+            {
+                continue;
+            }
+
+            AssignCatalogMatch( product, priceHits[0] );
+            usedKeys.Add( CatalogKey( priceHits[0].ShopifyProductId, priceHits[0].ShopifyVariantId ) );
+        }
     }
 
     private static void AssignCatalogMatch(

@@ -308,6 +308,7 @@ function mapSummaryRows(rowsRaw: unknown): VatReportDetails['rows'] {
               invoiceFileName: String(
                 d.invoiceFileName ?? d.InvoiceFileName ?? ''
               ),
+              comment: String(d.comment ?? d.Comment ?? ''),
               items: Array.isArray(detailItemsRaw)
                 ? detailItemsRaw.map((it) => {
                     const i = it as Record<string, unknown>;
@@ -621,12 +622,15 @@ export type VatReportExpenseInvoiceExtract = {
 
 export async function extractVatReportExpenseInvoice(
   file: File,
-  options?: { supplierId?: number }
+  options?: { supplierId?: number; matchFullCatalog?: boolean }
 ): Promise<VatReportExpenseInvoiceExtract> {
   const formData = new FormData();
   formData.append('file', file);
   if (options?.supplierId && options.supplierId > 0) {
     formData.append('supplierId', String(options.supplierId));
+  }
+  if (options?.matchFullCatalog) {
+    formData.append('matchFullCatalog', 'true');
   }
   const res = await fetch(
     `${getApiBaseUrl()}/Reports/expenses/extract-invoice`,
@@ -747,6 +751,7 @@ export async function updateVatReportRow(payload: {
   vatAmount: number;
   netAmount: number;
   shippingGrossAmount?: number;
+  orderNumber?: string;
 }): Promise<void> {
   const res = await fetch(`${getApiBaseUrl()}/Reports/rows/${payload.rowId}`, {
     method: 'PATCH',
@@ -759,6 +764,9 @@ export async function updateVatReportRow(payload: {
       netAmount: payload.netAmount,
       ...(typeof payload.shippingGrossAmount === 'number'
         ? { shippingGrossAmount: payload.shippingGrossAmount }
+        : {}),
+      ...(typeof payload.orderNumber === 'string'
+        ? { orderNumber: payload.orderNumber }
         : {}),
     }),
   });
@@ -773,6 +781,7 @@ export async function updateVatReportRow(payload: {
 
 export async function replaceManualVatReportRowItems(payload: {
   rowId: number;
+  orderNumber?: string;
   items: Array<{
     shopifyProductId: string;
     shopifyVariantId?: string;
@@ -789,7 +798,12 @@ export async function replaceManualVatReportRowItems(payload: {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       credentials: apiCredentials,
-      body: JSON.stringify({ items: payload.items }),
+      body: JSON.stringify({
+        ...(typeof payload.orderNumber === 'string'
+          ? { orderNumber: payload.orderNumber }
+          : {}),
+        items: payload.items,
+      }),
     }
   );
   if (!res.ok) {
@@ -917,6 +931,7 @@ export async function createVatReportRow(
     vatAmount: number;
     netAmount: number;
     shopifyOrderId?: string;
+    comment?: string;
     items?: Array<{
       shopifyProductId: string;
       shopifyVariantId?: string;
@@ -940,6 +955,7 @@ export async function createVatReportRow(
       vatAmount: payload.vatAmount,
       netAmount: payload.netAmount,
       shopifyOrderId: payload.shopifyOrderId ?? null,
+      comment: payload.comment?.trim() || null,
       items: payload.items ?? null,
     }),
   });

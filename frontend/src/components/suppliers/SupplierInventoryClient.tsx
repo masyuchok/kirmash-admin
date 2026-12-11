@@ -45,6 +45,7 @@ type Props = {
 };
 
 type SortColumn = 'received' | 'paid' | 'stock' | 'sold' | 'unpaid';
+type PaymentStatusFilter = 'all' | 'unpaid' | 'overpaid';
 
 function getUnpaidQuantity(row: SupplierInventoryRow): number {
   return Math.max(0, row.quantityToPay);
@@ -102,6 +103,8 @@ export default function SupplierInventoryClient({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [paymentStatusFilter, setPaymentStatusFilter] =
+    useState<PaymentStatusFilter>('all');
   const [salesSyncedAtUtc, setSalesSyncedAtUtc] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [selectedSupplierIds, setSelectedSupplierIds] = useState<Set<number>>(
@@ -250,6 +253,11 @@ export default function SupplierInventoryClient({
         selectedSupplierIds.has(row.supplierId)
       );
     }
+    if (paymentStatusFilter === 'unpaid') {
+      filtered = filtered.filter((row) => row.quantityToPay > 0);
+    } else if (paymentStatusFilter === 'overpaid') {
+      filtered = filtered.filter((row) => row.quantityToPay < 0);
+    }
     const q = searchQuery.trim().toLowerCase();
     if (q) {
       filtered = filtered.filter((row) => {
@@ -267,6 +275,7 @@ export default function SupplierInventoryClient({
   }, [
     rows,
     searchQuery,
+    paymentStatusFilter,
     showSupplierColumn,
     supplierOptions.length,
     selectedSupplierIds,
@@ -541,20 +550,46 @@ export default function SupplierInventoryClient({
                 )}
               </p>
               <div className="mt-2 flex flex-wrap gap-3 text-xs text-gray-500">
-                <span className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPaymentStatusFilter((prev) =>
+                      prev === 'unpaid' ? 'all' : 'unpaid'
+                    )
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 transition ${
+                    paymentStatusFilter === 'unpaid'
+                      ? 'bg-amber-100 text-amber-900 ring-1 ring-amber-300'
+                      : 'hover:bg-amber-50'
+                  }`}
+                  title="Паказаць толькі неаплочаныя"
+                >
                   <span
                     className="size-3 rounded bg-amber-100 ring-1 ring-amber-300"
                     aria-hidden
                   />
                   прадана, не аплочана
-                </span>
-                <span className="inline-flex items-center gap-1.5">
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPaymentStatusFilter((prev) =>
+                      prev === 'overpaid' ? 'all' : 'overpaid'
+                    )
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 transition ${
+                    paymentStatusFilter === 'overpaid'
+                      ? 'bg-violet-100 text-violet-900 ring-1 ring-violet-300'
+                      : 'hover:bg-violet-50'
+                  }`}
+                  title="Паказаць толькі з пераплатай"
+                >
                   <span
                     className="size-3 rounded bg-violet-100 ring-1 ring-violet-300"
                     aria-hidden
                   />
                   пераплата
-                </span>
+                </button>
               </div>
             </div>
             <div className="flex items-center gap-2">
@@ -582,18 +617,38 @@ export default function SupplierInventoryClient({
                 )}
               </button>
             </div>
-            <label className="w-full max-w-xs space-y-1">
-              <span className="text-xs font-medium uppercase tracking-wide text-gray-500">
-                Пошук
-              </span>
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.currentTarget.value)}
-                placeholder="Тавар або пастаўшчык"
-                className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-800 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
-              />
-            </label>
+            <div className="flex w-full max-w-xl flex-wrap items-end gap-3">
+              <label className="w-full min-w-[10rem] flex-1 space-y-1 sm:max-w-[11rem]">
+                <span className="text-xs font-medium uppercase tracking-wide text-gray-500">
+                  Статус
+                </span>
+                <select
+                  value={paymentStatusFilter}
+                  onChange={(e) =>
+                    setPaymentStatusFilter(
+                      e.currentTarget.value as PaymentStatusFilter
+                    )
+                  }
+                  className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-800 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
+                >
+                  <option value="all">Усе</option>
+                  <option value="unpaid">Не аплочана</option>
+                  <option value="overpaid">Пераплата</option>
+                </select>
+              </label>
+              <label className="w-full min-w-[12rem] flex-[2] space-y-1">
+                <span className="text-xs font-medium uppercase tracking-wide text-gray-500">
+                  Пошук
+                </span>
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.currentTarget.value)}
+                  placeholder="Тавар або пастаўшчык"
+                  className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-800 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20"
+                />
+              </label>
+            </div>
           </div>
           {exportNotice && (
             <p className="mt-3 text-sm text-gray-600">{exportNotice}</p>

@@ -429,6 +429,7 @@ public class VatReportQueryService
                 ShippingGrossAmount = r.ShippingGrossAmount,
                 ShippingNetAmount = r.ShippingNetAmount,
                 InvoiceFileName = r.InvoiceFileName,
+                Comment = r.Comment ?? string.Empty,
                 Items = r.Items
                     .Select( i => new ReportRowItemData
                     {
@@ -717,6 +718,7 @@ public class VatReportQueryService
             ShippingGrossAmount = row.ShippingGrossAmount,
             ShippingNetAmount = row.ShippingNetAmount,
             InvoiceFileName = row.InvoiceFileName,
+            Comment = row.Comment,
             Items = row.Items
                 .Select( i => new VatReportDetailsPolandItem
                 {
@@ -780,6 +782,7 @@ public class VatReportQueryService
         public decimal ShippingGrossAmount { get; set; }
         public decimal ShippingNetAmount { get; set; }
         public string InvoiceFileName { get; set; } = string.Empty;
+        public string Comment { get; set; } = string.Empty;
         public List<ReportRowItemData> Items { get; set; } = new();
     }
 

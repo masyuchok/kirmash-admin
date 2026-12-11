@@ -39,6 +39,8 @@ public static class BookProductCoverType
             || taxonomy.Contains( "oklad", StringComparison.OrdinalIgnoreCase )
             || attrName.Contains( "воклад", StringComparison.OrdinalIgnoreCase )
             || attrName.Contains( "облож", StringComparison.OrdinalIgnoreCase )
+            || attrName.Contains( "тип облож", StringComparison.OrdinalIgnoreCase )
+            || attrName.Contains( "тип воклад", StringComparison.OrdinalIgnoreCase )
             || attrName.Contains( "opraw", StringComparison.OrdinalIgnoreCase )
             || attrName.Contains( "binding", StringComparison.OrdinalIgnoreCase )
             || attrName.Contains( "cover", StringComparison.OrdinalIgnoreCase )

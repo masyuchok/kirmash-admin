@@ -72,8 +72,16 @@ public class VatReportService
         decimal grossAmount,
         decimal vatAmount,
         decimal netAmount,
-        decimal? shippingGrossAmount = null ) =>
-        _mutations.UpdateRowAsync( rowId, vatRatePercent, grossAmount, vatAmount, netAmount, shippingGrossAmount );
+        decimal? shippingGrossAmount = null,
+        string? orderNumber = null ) =>
+        _mutations.UpdateRowAsync(
+            rowId,
+            vatRatePercent,
+            grossAmount,
+            vatAmount,
+            netAmount,
+            shippingGrossAmount,
+            orderNumber );
 
     public Task UpdateRowItemVatAsync( int itemId, decimal vatRatePercent ) =>
         _mutations.UpdateRowItemVatAsync( itemId, vatRatePercent );

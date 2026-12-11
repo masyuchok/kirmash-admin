@@ -10,7 +10,11 @@ import {
   fetchBookGenreOptions,
   fetchBookVendorOptions,
   lookupBookFromUrl,
+  lookupPageImagesFromUrl,
   lookupSupplierCost,
+  looksLikeJunkDescription,
+  stripDescriptionChrome,
+  looksLikeBlurbPlace,
   mergeBookCandidates,
   styleBookCover,
   suggestBookGenres,
@@ -33,6 +37,18 @@ type Props = {
   initialSalePrice?: number | null;
   initialUnitCost?: number | null;
   initialQuantity?: string;
+  /** Prefill the supplier product URL (e.g. Bukinistka storefront link). */
+  initialUrl?: string | null;
+  /**
+   * Prefill bibliographic fields (e.g. Odoo). When importing a supplier URL,
+   * these win for non-empty fields; the page only fills gaps.
+   */
+  initialCandidate?: BookLookupCandidate | null;
+  /**
+   * When true, create the draft with 0 stock. Used by Bukinistka accept:
+   * accept applies +offer.Quantity as a delta — setting qty on create would double it.
+   */
+  skipInventoryOnCreate?: boolean;
   onClose: () => void;
   onCreated: (product: {
     shopifyProductId: string;
@@ -49,6 +65,24 @@ type Props = {
   onOpenShopifyManual: () => void;
 };
 
+/** Collapse CDN size variants so the gallery doesn't show 5 copies of one cover. */
+function productImageIdentityKey(url: string): string {
+  try {
+    const u = new URL(url.trim());
+    let path = decodeURIComponent(u.pathname).toLowerCase();
+    path = path.replace(/_\d+x\d*(?=\.(jpe?g|png|webp|gif)$)/i, '');
+    path = path.replace(/-\d{2,4}x\d{2,4}(?=\.(jpe?g|png|webp|gif)$)/i, '');
+    path = path.replace(/productgfx_(\d+)(?:_\d+)+/gi, 'productgfx_$1');
+    path = path.replace(
+      /\/upload\/resize_cache\/iblock\/([^/]+)\/\d+_\d+_[a-f0-9]+\/([^/?#]+)/i,
+      '/upload/iblock/$1/$2'
+    );
+    return `${u.host}${path}`;
+  } catch {
+    return url.trim().toLowerCase().split(/[?#]/)[0] ?? '';
+  }
+}
+
 const inputClass =
   'w-full rounded-md border border-gray-200 bg-white px-2.5 py-1.5 text-sm text-gray-900 shadow-sm placeholder:text-gray-400 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/25';
 
@@ -61,6 +95,9 @@ export default function BookAiLookupModal({
   initialSalePrice,
   initialUnitCost,
   initialQuantity,
+  initialUrl = null,
+  initialCandidate = null,
+  skipInventoryOnCreate = false,
   onClose,
   onCreated,
   onOpenShopifyManual,
@@ -232,10 +269,15 @@ export default function BookAiLookupModal({
       fillCoverIfMissing?: boolean;
       fillAgeIfMissing?: boolean;
       fillBiblioIfMissing?: boolean;
+      /** When true, keep initialUnitCost (e.g. Bukinistka offer price). */
+      lockUnitCost?: boolean;
     }): Promise<string | null> => {
       const sid = supplierId ? Number(supplierId) : NaN;
+      const lockUnitCost = Boolean(opts.lockUnitCost);
       if (!Number.isFinite(sid) || sid <= 0) {
-        setUnitCost('0');
+        if (!lockUnitCost) {
+          setUnitCost('0');
+        }
         setPriceListRowText(null);
         return null;
       }
@@ -246,7 +288,9 @@ export default function BookAiLookupModal({
           isbn: opts.isbn,
           author: opts.author,
         });
-        setUnitCost(formatPriceInput(match.unitCostBrutto));
+        if (!lockUnitCost) {
+          setUnitCost(formatPriceInput(match.unitCostBrutto));
+        }
         setPriceListRowText(match.priceListRowText);
         if (
           opts.fillWeightIfMissing &&
@@ -280,7 +324,10 @@ export default function BookAiLookupModal({
               prev.trim() ? prev : String(match.pageCount)
             );
           }
-          if (match.placeOfPublication) {
+          if (
+            match.placeOfPublication &&
+            !looksLikeBlurbPlace(match.placeOfPublication)
+          ) {
             setEditPlace(
               (prev) => prev.trim() || match.placeOfPublication || ''
             );
@@ -296,7 +343,9 @@ export default function BookAiLookupModal({
         }
         return match.priceListRowText;
       } catch {
-        setUnitCost('0');
+        if (!lockUnitCost) {
+          setUnitCost('0');
+        }
         setPriceListRowText(null);
         return null;
       }
@@ -405,7 +454,22 @@ export default function BookAiLookupModal({
 
   const applyCandidatePrices = useCallback(
     async (cand: BookLookupCandidate | null): Promise<string | null> => {
-      setSalePrice(formatPriceInput(cand?.salePrice));
+      const lockSalePrice =
+        initialSalePrice != null &&
+        Number.isFinite(initialSalePrice) &&
+        initialSalePrice > 0;
+      const lockUnitCost =
+        initialUnitCost != null &&
+        Number.isFinite(initialUnitCost) &&
+        initialUnitCost > 0;
+      if (lockSalePrice) {
+        setSalePrice(String(initialSalePrice));
+      } else {
+        setSalePrice(formatPriceInput(cand?.salePrice));
+      }
+      if (lockUnitCost) {
+        setUnitCost(String(initialUnitCost));
+      }
       const hasPageWeight = cand?.weightKg != null && Number(cand.weightKg) > 0;
       const pageCover =
         cand?.coverType === 'soft' || cand?.coverType === 'hard'
@@ -424,7 +488,8 @@ export default function BookAiLookupModal({
         cand?.pageCount != null && cand.pageCount > 0
           ? String(cand.pageCount)
           : '';
-      const pagePlace = (cand?.placeOfPublication || '').trim();
+      const pagePlaceRaw = (cand?.placeOfPublication || '').trim();
+      const pagePlace = looksLikeBlurbPlace(pagePlaceRaw) ? '' : pagePlaceRaw;
       const pageTranslation = (cand?.translation || '').trim();
       const pageYear =
         cand?.year != null && cand.year > 0 ? String(cand.year) : '';
@@ -443,16 +508,27 @@ export default function BookAiLookupModal({
         fillCoverIfMissing: !pageCover,
         fillAgeIfMissing: !pageAge,
         fillBiblioIfMissing: true,
+        lockUnitCost,
       });
     },
-    [loadSupplierUnitCost]
+    [initialSalePrice, initialUnitCost, loadSupplierUnitCost]
   );
 
   const applyCandidateMedia = (cand: BookLookupCandidate | null) => {
     const nextCover = cand?.coverImageUrl?.trim() || null;
-    const nextExtra = (cand?.additionalImageUrls ?? [])
-      .map((u) => u.trim())
-      .filter((u) => /^https?:\/\//i.test(u) && u !== nextCover);
+    const coverKey = nextCover ? productImageIdentityKey(nextCover) : '';
+    const seenKeys = new Set<string>(coverKey ? [coverKey] : []);
+    const nextExtra: string[] = [];
+    for (const raw of cand?.additionalImageUrls ?? []) {
+      const u = raw.trim();
+      if (!/^https?:\/\//i.test(u)) continue;
+      const key = productImageIdentityKey(u);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      nextExtra.push(u);
+      // Cover is cut out/styled; raw extras often keep studio backdrop — keep at most one.
+      if (nextExtra.length >= 1) break;
+    }
     setCoverImageUrl(nextCover);
     setAdditionalImageUrls(nextExtra);
     setAdditionalImageDataUrls({});
@@ -604,13 +680,36 @@ export default function BookAiLookupModal({
       ? String(initialUnitCost)
       : '0';
   const quantityDefault = initialQuantity ?? '1';
+  const urlDefault = (initialUrl ?? '').trim();
 
   useEffect(() => {
-    if (!open || step !== 'menu') return;
+    if (!open || (step !== 'menu' && step !== 'link')) return;
     setSalePrice(salePriceDefault);
     setUnitCost(unitCostDefault);
     setQuantity(quantityDefault);
   }, [open, step, salePriceDefault, unitCostDefault, quantityDefault]);
+
+  // When parent seed qty arrives late (Odoo preview), refresh unless user already edited.
+  const prevQuantityDefaultRef = useRef(quantityDefault);
+  useEffect(() => {
+    if (!open) return;
+    const prev = prevQuantityDefaultRef.current;
+    prevQuantityDefaultRef.current = quantityDefault;
+    if (prev === quantityDefault) return;
+    setQuantity((current) => {
+      if (step === 'edit' && current.trim() !== String(prev).trim()) {
+        return current;
+      }
+      return quantityDefault;
+    });
+  }, [open, quantityDefault, step]);
+
+  useEffect(() => {
+    if (!open) return;
+    setManualUrl(urlDefault);
+    setStep(urlDefault ? 'link' : 'menu');
+    setError(null);
+  }, [open, urlDefault]);
 
   if (!open) return null;
 
@@ -618,7 +717,7 @@ export default function BookAiLookupModal({
     setStep('menu');
     setError(null);
     setCandidate(null);
-    setManualUrl('');
+    setManualUrl(urlDefault);
     setCoverImageUrl(null);
     setAdditionalImageUrls([]);
     setAdditionalImageDataUrls({});
@@ -654,6 +753,19 @@ export default function BookAiLookupModal({
     setEditDescription('');
   };
 
+  const applySeedFields = (seed: BookLookupCandidate | null | undefined) => {
+    if (!seed) return;
+    setEditTitle(seed.title?.trim() || '');
+    setEditAuthor(seed.author?.trim() || '');
+    setEditIsbn(seed.isbn?.trim() || '');
+    setEditPublisher(seed.publisher?.trim() || '');
+    {
+      const seedDesc = stripDescriptionChrome(seed.description?.trim() || '');
+      setEditDescription(looksLikeJunkDescription(seedDesc) ? '' : seedDesc);
+    }
+    applyCandidateMedia(seed);
+  };
+
   const importManualUrl = async () => {
     const url = manualUrl.trim();
     if (!url) {
@@ -669,21 +781,67 @@ export default function BookAiLookupModal({
         try {
           fromBackend = await lookupBookFromUrl({ url });
         } catch (err) {
-          if (!fromPage?.title?.trim()) {
+          if (!fromPage?.title?.trim() && !initialCandidate?.title?.trim()) {
             throw err;
           }
         }
       }
-      const imported = mergeBookCandidates(fromPage, fromBackend);
+      // Odoo/seed first for text; supplier page fills blanks.
+      const fromUrl = mergeBookCandidates(fromPage, fromBackend);
+      let imported = mergeBookCandidates(initialCandidate, fromUrl);
       if (!imported?.title?.trim()) {
         throw new Error(
           'Не ўдалося прачытаць назву са старонкі крамы. Паспрабуйце яшчэ раз або ўвядзіце даныя ўручную.'
         );
       }
 
+      // Description: page blurb over Odoo/shop chrome (shipping/loyalty notices).
+      const pageDescription = fromUrl?.description?.trim() || '';
+      if (
+        pageDescription &&
+        !looksLikeJunkDescription(pageDescription) &&
+        (looksLikeJunkDescription(imported.description) ||
+          pageDescription.length >=
+            (imported.description?.trim().length ?? 0) + 40)
+      ) {
+        imported = { ...imported, description: pageDescription };
+      }
+
+      // Photos: prefer page/URL over Odoo/offer seed (seed often has no usable cover).
+      const pageCover = fromUrl?.coverImageUrl?.trim() || '';
+      if (pageCover && /^https?:\/\//i.test(pageCover)) {
+        imported = {
+          ...imported,
+          coverImageUrl: pageCover,
+          additionalImageUrls:
+            (fromUrl?.additionalImageUrls?.length ?? 0) > 0
+              ? fromUrl!.additionalImageUrls
+              : imported.additionalImageUrls,
+        };
+      } else {
+        // Dedicated image scrape (Shoper gallery / itemprop) when from-url had no cover.
+        try {
+          const pageImages = await lookupPageImagesFromUrl({ url });
+          if (pageImages.coverImageUrl) {
+            imported = {
+              ...imported,
+              coverImageUrl: pageImages.coverImageUrl,
+              additionalImageUrls:
+                pageImages.additionalImageUrls.length > 0
+                  ? pageImages.additionalImageUrls
+                  : imported.additionalImageUrls,
+              url: pageImages.url || imported.url,
+            };
+          }
+        } catch {
+          // keep bibliographic fields / Odoo seed cover
+        }
+      }
+
       const slugNote = imported.snippet?.trim() || '';
       const isSlugGuess =
         !fromPage &&
+        !initialCandidate?.title?.trim() &&
         (slugNote.includes('Назва з URL') ||
           slugNote.includes('крама не аддала'));
 
@@ -691,9 +849,15 @@ export default function BookAiLookupModal({
       setEditAuthor(imported.author?.trim() || '');
       setEditIsbn(imported.isbn?.trim() || '');
       setEditPublisher(imported.publisher?.trim() || '');
-      setEditDescription(imported.description?.trim() || '');
+      {
+        const desc = stripDescriptionChrome(imported.description?.trim() || '');
+        setEditDescription(looksLikeJunkDescription(desc) ? '' : desc);
+      }
       applyCandidateMedia(imported);
       setCandidate(imported);
+      setSalePrice(salePriceDefault);
+      setUnitCost(unitCostDefault);
+      setQuantity(quantityDefault);
       setError(isSlugGuess ? slugNote : null);
       setSelectedGenres([]);
       setStep('edit');
@@ -743,28 +907,34 @@ export default function BookAiLookupModal({
       const message =
         err instanceof Error ? err.message : 'Памылка чытання спасылкі';
       setError(`${message} Можаце запоўніць назву і аўтара ўручную ніжэй.`);
-      setEditTitle('');
-      setEditAuthor('');
-      setEditIsbn('');
-      setEditPublisher('');
-      setEditDescription('');
-      setCoverImageUrl(null);
-      setAdditionalImageUrls([]);
-      setAdditionalImageDataUrls({});
-      setCurrentCoverTemp(null);
-      setSourceCoverTemp(null);
-      setStyledCoverTemp(null);
-      setAdditionalTempMediaIds({});
-      setStyledPreview(null);
-      setEditWeight('');
-      setSalePrice('0');
-      setUnitCost('0');
+      if (initialCandidate?.title?.trim()) {
+        applySeedFields(initialCandidate);
+        setCandidate({ ...initialCandidate, url, source: 'odoo' });
+      } else {
+        setEditTitle('');
+        setEditAuthor('');
+        setEditIsbn('');
+        setEditPublisher('');
+        setEditDescription('');
+        setCoverImageUrl(null);
+        setAdditionalImageUrls([]);
+        setAdditionalImageDataUrls({});
+        setCurrentCoverTemp(null);
+        setSourceCoverTemp(null);
+        setStyledCoverTemp(null);
+        setAdditionalTempMediaIds({});
+        setStyledPreview(null);
+        setEditWeight('');
+        setCandidate({
+          title: '',
+          url,
+          source: 'manual',
+        });
+      }
+      setSalePrice(salePriceDefault);
+      setUnitCost(unitCostDefault);
+      setQuantity(quantityDefault);
       setSelectedGenres([]);
-      setCandidate({
-        title: '',
-        url,
-        source: 'manual',
-      });
       setStep('edit');
       void ensureGenreOptions();
       void ensureVendorOptions();
@@ -907,8 +1077,9 @@ export default function BookAiLookupModal({
           Number.isFinite(weightParsed) && weightParsed > 0
             ? weightParsed
             : undefined,
-        quantity:
-          Number.isFinite(quantityParsed) && quantityParsed > 0
+        quantity: skipInventoryOnCreate
+          ? undefined
+          : Number.isFinite(quantityParsed) && quantityParsed > 0
             ? Math.floor(quantityParsed)
             : undefined,
         author: editAuthor.trim() || undefined,
@@ -938,9 +1109,16 @@ export default function BookAiLookupModal({
 
       const shopifyProductId = created.shopifyProductId;
       const imageAlts = created.imageAlts;
-      void imagesPromise
-        .then(async (images) => {
-          if (!images.hasAnyPhoto) return;
+
+      // Wait for photos before opening admin — otherwise Media looks empty
+      // and attach failures were previously only console.warn.
+      let mediaWarning: string | null = null;
+      try {
+        const images = await imagesPromise;
+        if (expectCover && !images.hasAnyPhoto) {
+          mediaWarning =
+            'Тавар створаны, але байты фота не падрыхтаваліся (CDN/кэш). Дадайце выяву ўручную ў Shopify.';
+        } else if (images.hasAnyPhoto) {
           const coverAlt =
             imageAlts.find((alt) => alt.imageId === 'cover')?.alt || undefined;
           const additionalDataUrls = images.readyExtras
@@ -966,13 +1144,20 @@ export default function BookAiLookupModal({
             coverImageAlt: coverAlt,
             additionalImageAlts,
           });
-          if (media.errors.length > 0) {
-            console.warn('attach-draft-images partial errors', media.errors);
+          if (media.attachedCount === 0) {
+            mediaWarning =
+              media.errors[0] ||
+              'Тавар створаны, але фота не дадаліся ў Shopify. Дадайце выяву ўручную.';
+          } else if (media.errors.length > 0) {
+            mediaWarning = `Фота дададзены часткова: ${media.errors[0]}`;
           }
-        })
-        .catch((mediaErr: unknown) => {
-          console.warn('attach-draft-images failed', mediaErr);
-        });
+        }
+      } catch (mediaErr: unknown) {
+        mediaWarning =
+          mediaErr instanceof Error
+            ? `Тавар створаны, але фота не дадаліся: ${mediaErr.message}`
+            : 'Тавар створаны, але фота не дадаліся ў Shopify.';
+      }
 
       if (!created.shopifyAdminUrl) {
         adminTab?.close();
@@ -1004,6 +1189,10 @@ export default function BookAiLookupModal({
         productAdminUrl: created.shopifyAdminUrl,
         mainImageUrl: coverImageUrl || styledCoverPreview || null,
       });
+
+      if (mediaWarning) {
+        window.alert(mediaWarning);
+      }
 
       onClose();
       resetToMenu();
@@ -1049,12 +1238,12 @@ export default function BookAiLookupModal({
       return null;
     }
     return (
-      <div className="shrink-0">
+      <div className="w-full min-w-0 sm:max-w-[16.5rem] sm:shrink-0">
         <label className={labelClass}>Фота</label>
         {coverCacheError ? (
           <p className="mb-1 text-xs text-red-600">{coverCacheError}</p>
         ) : null}
-        <div className="flex flex-wrap items-start gap-2">
+        <div className="flex max-w-full flex-wrap items-start gap-2">
           {styledCoverLoading && !displayCoverSrc ? (
             <div className="flex h-28 w-28 items-center justify-center rounded-lg border border-gray-200 bg-gray-50 text-xs text-gray-500">
               Апрацоўка…
@@ -1063,7 +1252,7 @@ export default function BookAiLookupModal({
             <div className="relative shrink-0">
               <button
                 type="button"
-                className="group relative block overflow-hidden rounded-lg border border-gray-200 bg-neutral-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                className="group relative block overflow-hidden rounded-lg border border-gray-200 bg-gray-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
                 onClick={() => openLightbox(displayCoverSrc)}
                 title="Павялічыць"
               >
@@ -1188,7 +1377,7 @@ export default function BookAiLookupModal({
                 className="w-full rounded-xl border border-gray-200 px-4 py-3 text-left text-sm font-medium text-gray-900 hover:bg-gray-50"
                 onClick={() => {
                   setError(null);
-                  setManualUrl('');
+                  setManualUrl(urlDefault);
                   setStep('link');
                 }}
               >

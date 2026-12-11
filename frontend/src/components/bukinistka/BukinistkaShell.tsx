@@ -6,13 +6,19 @@ import { fetchBukinistkaPendingOffersCount } from '@/lib/api/bukinistka-offers';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
-import { FiBookOpen, FiLogOut, FiShoppingBag } from 'react-icons/fi';
+import { FiBookOpen, FiLogOut, FiPackage, FiShoppingBag } from 'react-icons/fi';
 
 const nav = [
   {
     href: '/bukinistka/products',
     label: 'Прадукты',
     icon: FiShoppingBag,
+    exact: false,
+  },
+  {
+    href: '/bukinistka/supplies',
+    label: 'Пастаўкі',
+    icon: FiPackage,
     exact: false,
   },
   {
@@ -89,7 +95,7 @@ export default function BukinistkaShell({
         <div className="border-b border-gray-100 px-3 py-3">
           <BukinistkaLogo />
           <p className="mt-2 text-center text-[10px] font-medium uppercase tracking-wide text-gray-400">
-            Панэль кіравання
+            Панель кіравання працы з Kirma.sh
           </p>
         </div>
         <nav className="flex-1 overflow-y-auto p-3">

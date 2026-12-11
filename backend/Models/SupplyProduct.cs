@@ -10,6 +10,12 @@ namespace backend.Models
         public string ShopifyProductId { get; set; } = string.Empty;
         /// <summary>Empty when the line applies to the product default (legacy) or single implicit variant.</summary>
         public string ShopifyVariantId { get; set; } = string.Empty;
+        /// <summary>
+        /// Optional display title (e.g. Bukinistka ledger lines from Odoo catalog).
+        /// Empty for legacy Kirma admin supplies that resolve titles elsewhere.
+        /// </summary>
+        public string ProductTitle { get; set; } = string.Empty;
+        public string ProductAuthor { get; set; } = string.Empty;
         public int Quantity { get; set; }
         public decimal SupplierPrice { get; set; }
         public decimal VatRatePercent { get; set; } = 23m;

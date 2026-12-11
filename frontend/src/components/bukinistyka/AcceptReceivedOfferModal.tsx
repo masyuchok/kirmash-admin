@@ -4,6 +4,7 @@ import {
   createKirmaShopifyProduct,
   fetchKirmaCreateShopifyProductPreview,
   KirmaCreateShopifyProductError,
+  type AcceptBukinistkaOfferByKirmaInput,
   type KirmaBukinistkaOffer,
   type KirmaCreateShopifyProductPreview,
 } from '@/lib/api/bukinistka-offers';
@@ -11,17 +12,41 @@ import {
   fetchProductsCatalogPage,
   fetchProductsWithSuppliers,
 } from '@/lib/api/products';
+import { fetchSupplies } from '@/lib/api/supplies';
+import { fetchSupplierOptions, type SupplierOption } from '@/lib/api/suppliers';
 import BookAiLookupModal from '@/components/supplies/BookAiLookupModal';
+import { looksLikeJunkDescription } from '@/lib/api/bookLookup';
+import type { BookLookupCandidate } from '@/lib/api/bookLookup';
 import {
   calcNetUnitPriceFromGross,
   recalcMarginBySaleGross,
 } from '@/lib/suppliers/inventoryPricing';
+import type { SupplyListItem } from '@/types/supply';
 import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { FiSearch, FiX } from 'react-icons/fi';
 
 type AcceptMode = 'link' | 'create';
 type BarcodeConflictChoice = 'clear' | 'manual' | null;
+type SupplyMode = 'none' | 'new' | 'existing';
+
+function todayIsoDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function pickDefaultBukinistkaSupplierId(
+  suppliers: SupplierOption[]
+): number | null {
+  const match = suppliers.find((s) => {
+    const name = s.name.toLowerCase();
+    return name.includes('букін') || name.includes('bukin');
+  });
+  return match?.id && match.id > 0 ? match.id : null;
+}
 
 type ProductOption = {
   shopifyProductId: string;
@@ -36,11 +61,7 @@ type Props = {
   submitting: boolean;
   error: string | null;
   onClose: () => void;
-  onSubmit: (input: {
-    shopifyProductId: string;
-    shopifyVariantId?: string;
-    salePrice?: number | null;
-  }) => void;
+  onSubmit: (input: AcceptBukinistkaOfferByKirmaInput) => void;
 };
 
 function formatPrice(value: number): string {
@@ -53,6 +74,67 @@ function formatPrice(value: number): string {
 
 function roundMoney(value: number): number {
   return Math.round(value * 100) / 100;
+}
+
+function stripHtmlToText(html: string | null | undefined): string {
+  if (!html?.trim()) return '';
+  return html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/\s+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+function parseWeightKg(raw: string | null | undefined): number | null {
+  if (!raw?.trim()) return null;
+  const match = raw.match(/(\d+(?:[.,]\d+)?)/);
+  if (!match) return null;
+  const n = Number(match[1].replace(',', '.'));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** Odoo / offer fields for Book AI create — page URL only fills blanks. */
+function buildOdooSeedCandidate(
+  offer: KirmaBukinistkaOffer,
+  preview: KirmaCreateShopifyProductPreview | null
+): BookLookupCandidate {
+  const title = (preview?.productName || offer.productName || '').trim();
+  const author = (preview?.productAuthor || offer.productAuthor || '').trim();
+  const descriptionRaw = stripHtmlToText(preview?.descriptionHtml);
+  const description =
+    descriptionRaw && !looksLikeJunkDescription(descriptionRaw)
+      ? descriptionRaw
+      : null;
+  const odooList =
+    preview?.odooListPrice != null &&
+    Number.isFinite(preview.odooListPrice) &&
+    preview.odooListPrice > 0
+      ? preview.odooListPrice
+      : null;
+  return {
+    title,
+    author: author || null,
+    isbn: preview?.barcodeDigits?.trim() || null,
+    publisher: preview?.vendor?.trim() || offer.supplierName?.trim() || null,
+    description,
+    // Only seed absolute covers — never block page scrape with a relative/broken offer thumb.
+    coverImageUrl: (() => {
+      const u = offer.mainImageUrl?.trim() || '';
+      return /^https?:\/\//i.test(u) ? u : null;
+    })(),
+    weightKg: parseWeightKg(preview?.weightKg),
+    salePrice: odooList,
+    url: offer.storefrontUrl?.trim() || '',
+    source: 'odoo',
+  };
 }
 
 function digitsOnly(value: string): string {
@@ -138,6 +220,15 @@ export default function AcceptReceivedOfferModal({
   const [manualBarcodeInput, setManualBarcodeInput] = useState('');
   const [newCardOpen, setNewCardOpen] = useState(false);
   const [productCreateAdminUrl, setProductCreateAdminUrl] = useState('');
+  const [supplyMode, setSupplyMode] = useState<SupplyMode>('none');
+  const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
+  const [supplies, setSupplies] = useState<SupplyListItem[]>([]);
+  const [supplyMetaLoading, setSupplyMetaLoading] = useState(false);
+  const [supplyMetaError, setSupplyMetaError] = useState<string | null>(null);
+  const [supplySupplierId, setSupplySupplierId] = useState('');
+  const [supplyDate, setSupplyDate] = useState(todayIsoDate);
+  const [supplyNote, setSupplyNote] = useState('');
+  const [existingSupplyId, setExistingSupplyId] = useState('');
 
   useEffect(() => {
     setMounted(true);
@@ -160,6 +251,11 @@ export default function AcceptReceivedOfferModal({
     setBarcodeChoice(null);
     setManualBarcodeInput('');
     setNewCardOpen(false);
+    setSupplyMode('none');
+    setSupplyDate(todayIsoDate());
+    setSupplyNote('');
+    setExistingSupplyId('');
+    setSupplyMetaError(null);
 
     let cancelled = false;
     setProductsLoading(true);
@@ -285,9 +381,96 @@ export default function AcceptReceivedOfferModal({
       .slice(0, 80);
   }, [products, searchQuery]);
 
+  const odooSeedCandidate = useMemo(
+    () => (offer ? buildOdooSeedCandidate(offer, createPreview) : null),
+    [offer, createPreview]
+  );
+
+  useEffect(() => {
+    if (!open || !offer?.isAssignment) {
+      setSuppliers([]);
+      setSupplies([]);
+      setSupplySupplierId('');
+      return;
+    }
+
+    let cancelled = false;
+    setSupplyMetaLoading(true);
+    setSupplyMetaError(null);
+
+    Promise.all([fetchSupplierOptions(), fetchSupplies()])
+      .then(([supplierRows, supplyRows]) => {
+        if (cancelled) return;
+        setSuppliers(supplierRows);
+        setSupplies(supplyRows);
+        const preferred = pickDefaultBukinistkaSupplierId(supplierRows);
+        setSupplySupplierId(
+          preferred != null
+            ? String(preferred)
+            : supplierRows[0]
+              ? String(supplierRows[0].id)
+              : ''
+        );
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setSupplyMetaError(
+            err instanceof Error
+              ? err.message
+              : 'Не ўдалося загрузіць пастаўшчыкоў / пастаўкі.'
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setSupplyMetaLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, offer]);
+
+  const suppliesForSupplier = useMemo(() => {
+    const sid = Number(supplySupplierId);
+    if (!Number.isFinite(sid) || sid <= 0) return [];
+    return supplies
+      .filter((s) => s.supplierId === sid)
+      .sort(
+        (a, b) => b.date.localeCompare(a.date) || Number(b.id) - Number(a.id)
+      );
+  }, [supplies, supplySupplierId]);
+
+  useEffect(() => {
+    if (supplyMode !== 'existing') return;
+    if (
+      existingSupplyId &&
+      suppliesForSupplier.some((s) => s.id === existingSupplyId)
+    ) {
+      return;
+    }
+    setExistingSupplyId(suppliesForSupplier[0]?.id ?? '');
+  }, [supplyMode, suppliesForSupplier, existingSupplyId]);
+
   if (!open || !mounted || !offer) return null;
 
   const offerCost = roundMoney(offer.grossUnitCost);
+  // Prefer live Odoo stock for the offer product; fall back to the offer row qty.
+  const offerQuantityDefault = (() => {
+    const fromOdoo = createPreview?.odooQuantityInStock;
+    if (fromOdoo != null && Number.isFinite(fromOdoo) && fromOdoo > 0) {
+      return String(Math.floor(fromOdoo));
+    }
+    const fromPreviewOffer = createPreview?.offerQuantity;
+    if (
+      fromPreviewOffer != null &&
+      Number.isFinite(fromPreviewOffer) &&
+      fromPreviewOffer > 0
+    ) {
+      return String(Math.floor(fromPreviewOffer));
+    }
+    if (offer.quantity > 0) return String(Math.floor(offer.quantity));
+    return '1';
+  })();
   const parsedLinkPrice = Number.parseFloat(salePriceInput.replace(',', '.'));
   const linkPriceValid =
     salePriceInput.trim() !== '' &&
@@ -309,15 +492,30 @@ export default function AcceptReceivedOfferModal({
     (barcodeChoice === 'manual' && manualBarcodeDigits.length > 0);
 
   const busy = submitting || creatingProduct;
+  const supplyReady = (() => {
+    if (!offer.isAssignment || supplyMode === 'none') return true;
+    if (supplyMetaLoading || supplyMetaError) return false;
+    if (supplyMode === 'new') {
+      const sid = Number(supplySupplierId);
+      return Number.isFinite(sid) && sid > 0 && Boolean(supplyDate);
+    }
+    const eid = Number(existingSupplyId);
+    return Number.isFinite(eid) && eid > 0;
+  })();
   const canSubmitLink =
-    !busy && mode === 'link' && selectedId.trim().length > 0 && linkPriceValid;
+    !busy &&
+    mode === 'link' &&
+    selectedId.trim().length > 0 &&
+    linkPriceValid &&
+    supplyReady;
   const canSubmitCreate =
     !busy &&
     mode === 'create' &&
     !createPreviewLoading &&
     createPreview != null &&
     createPriceValid &&
-    barcodeConflictResolved;
+    barcodeConflictResolved &&
+    supplyReady;
   const canSubmit = mode === 'link' ? canSubmitLink : canSubmitCreate;
 
   const resolveLinkSalePrice = (): number | null | undefined => {
@@ -327,11 +525,64 @@ export default function AcceptReceivedOfferModal({
     return next === current ? undefined : next;
   };
 
+  const buildSupplyFields = (
+    effectiveSalePrice: number | null | undefined
+  ): Pick<
+    AcceptBukinistkaOfferByKirmaInput,
+    | 'includeInSupply'
+    | 'supplyId'
+    | 'supplierId'
+    | 'supplyDate'
+    | 'supplyNote'
+    | 'salePrice'
+  > => {
+    if (!offer.isAssignment || supplyMode === 'none') {
+      return { includeInSupply: false };
+    }
+
+    const saleForSupply =
+      effectiveSalePrice != null && effectiveSalePrice > 0
+        ? effectiveSalePrice
+        : undefined;
+
+    if (supplyMode === 'existing') {
+      const sid = Number(existingSupplyId);
+      return {
+        includeInSupply: true,
+        supplyId: sid,
+        salePrice: saleForSupply,
+      };
+    }
+
+    return {
+      includeInSupply: true,
+      supplierId: Number(supplySupplierId),
+      supplyDate,
+      supplyNote: supplyNote.trim() || undefined,
+      salePrice: saleForSupply,
+    };
+  };
+
   const handleSubmitLink = () => {
     if (!selected || !canSubmitLink) return;
+    const shopifySalePrice = resolveLinkSalePrice();
+    const effectiveSale = linkPriceValid
+      ? roundMoney(parsedLinkPrice)
+      : shopifySalePrice;
+    const supplyFields = buildSupplyFields(effectiveSale);
     onSubmit({
       shopifyProductId: selected.shopifyProductId,
-      salePrice: resolveLinkSalePrice(),
+      // Keep Shopify price update only when changed; for supply always send
+      // effective price via salePrice when includeInSupply.
+      salePrice: supplyFields.includeInSupply
+        ? (supplyFields.salePrice ?? shopifySalePrice)
+        : shopifySalePrice,
+      vatRatePercent: vatRate,
+      includeInSupply: supplyFields.includeInSupply,
+      supplyId: supplyFields.supplyId,
+      supplierId: supplyFields.supplierId,
+      supplyDate: supplyFields.supplyDate,
+      supplyNote: supplyFields.supplyNote,
     });
   };
 
@@ -349,10 +600,19 @@ export default function AcceptReceivedOfferModal({
             : { barcodeDigits: manualBarcodeDigits }
           : undefined
       );
+      const supplyFields = buildSupplyFields(roundMoney(parsedCreatePrice));
       onSubmit({
         shopifyProductId: created.shopifyProductId,
         shopifyVariantId: created.shopifyVariantId,
-        salePrice: undefined,
+        salePrice: supplyFields.includeInSupply
+          ? supplyFields.salePrice
+          : undefined,
+        vatRatePercent: vatRate,
+        includeInSupply: supplyFields.includeInSupply,
+        supplyId: supplyFields.supplyId,
+        supplierId: supplyFields.supplierId,
+        supplyDate: supplyFields.supplyDate,
+        supplyNote: supplyFields.supplyNote,
       });
     } catch (err: unknown) {
       if (isBarcodeConflictError(err)) {
@@ -459,7 +719,7 @@ export default function AcceptReceivedOfferModal({
                   : ''}
               </p>
               <p className="mt-0.5 text-xs text-gray-500">
-                {offer.quantity} шт.
+                {offerQuantityDefault} шт.
                 {offer.isAssignment
                   ? ' · Завяжыце з Shopify — у Odoo ўласнік стане Кірмаш.'
                   : ' · Завяжыце з Shopify — склад павялічыцца.'}
@@ -531,8 +791,11 @@ export default function AcceptReceivedOfferModal({
             >
               Дадаць новы
             </button>
-            <label className="ml-auto flex items-center gap-2 text-xs text-gray-600">
-              VAT
+            <label
+              className="ml-auto flex items-center gap-2 text-xs text-gray-600"
+              title="Стаўка VAT прадукту ў Kirma (для справаздач і каталога)"
+            >
+              VAT прадукту
               <select
                 value={vatRate}
                 onChange={(e) =>
@@ -540,6 +803,7 @@ export default function AcceptReceivedOfferModal({
                 }
                 disabled={busy}
                 className="rounded-md border border-gray-200 bg-white px-2 py-1 text-xs text-gray-900"
+                aria-label="Стаўка VAT прадукту"
               >
                 <option value={5}>5%</option>
                 <option value={23}>23%</option>
@@ -870,6 +1134,136 @@ export default function AcceptReceivedOfferModal({
               </div>
             )}
 
+            {offer.isAssignment ? (
+              <div className="space-y-3 rounded-lg border border-gray-200 bg-gray-50 px-3 py-3">
+                <div>
+                  <p className="text-sm font-medium text-gray-900">
+                    Улічыць у пастаўцы
+                  </p>
+                  <p className="mt-0.5 text-xs text-gray-500">
+                    Астатак у Shopify ужо дадаецца пры прыёмцы — у пастаўцы
+                    радок без паўторнага сінху.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      ['none', 'Без пастаўкі'],
+                      ['new', 'Новая пастаўка'],
+                      ['existing', 'Існуючая'],
+                    ] as const
+                  ).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      disabled={busy || supplyMetaLoading}
+                      onClick={() => setSupplyMode(value)}
+                      className={`rounded-lg px-3 py-1.5 text-sm font-medium transition disabled:opacity-50 ${
+                        supplyMode === value
+                          ? 'bg-primary/10 text-primary'
+                          : 'bg-white text-gray-700 ring-1 ring-gray-200 hover:bg-gray-100'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {supplyMetaLoading ? (
+                  <p className="text-xs text-gray-500">
+                    Загрузка пастаўшчыкоў…
+                  </p>
+                ) : null}
+                {supplyMetaError ? (
+                  <p className="rounded-md bg-red-50 px-2.5 py-1.5 text-xs text-red-700">
+                    {supplyMetaError}
+                  </p>
+                ) : null}
+
+                {supplyMode !== 'none' && !supplyMetaLoading ? (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="block sm:col-span-2">
+                      <span className="mb-1 block text-xs font-medium text-gray-600">
+                        Пастаўшчык
+                      </span>
+                      <select
+                        value={supplySupplierId}
+                        onChange={(e) => setSupplySupplierId(e.target.value)}
+                        disabled={busy}
+                        className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 outline-none ring-primary/30 focus:border-primary focus:ring-2 disabled:opacity-50"
+                      >
+                        {suppliers.length === 0 ? (
+                          <option value="">Няма пастаўшчыкоў</option>
+                        ) : (
+                          suppliers.map((s) => (
+                            <option key={s.id} value={String(s.id)}>
+                              {s.name}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </label>
+
+                    {supplyMode === 'new' ? (
+                      <>
+                        <label className="block sm:col-span-2">
+                          <span className="mb-1 block text-xs font-medium text-gray-600">
+                            Дата пастаўкі
+                          </span>
+                          <input
+                            type="date"
+                            value={supplyDate}
+                            onChange={(e) => setSupplyDate(e.target.value)}
+                            disabled={busy}
+                            className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 outline-none ring-primary/30 focus:border-primary focus:ring-2 disabled:opacity-50"
+                          />
+                        </label>
+                        <label className="block sm:col-span-2">
+                          <span className="mb-1 block text-xs font-medium text-gray-600">
+                            Нататка
+                          </span>
+                          <textarea
+                            value={supplyNote}
+                            onChange={(e) => setSupplyNote(e.target.value)}
+                            disabled={busy}
+                            rows={2}
+                            maxLength={2000}
+                            placeholder="Кароткі каментар да пастаўкі…"
+                            className="w-full resize-y rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 outline-none ring-primary/30 focus:border-primary focus:ring-2 disabled:opacity-50"
+                          />
+                        </label>
+                      </>
+                    ) : (
+                      <label className="block sm:col-span-2">
+                        <span className="mb-1 block text-xs font-medium text-gray-600">
+                          Пастаўка
+                        </span>
+                        <select
+                          value={existingSupplyId}
+                          onChange={(e) => setExistingSupplyId(e.target.value)}
+                          disabled={busy || suppliesForSupplier.length === 0}
+                          className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 outline-none ring-primary/30 focus:border-primary focus:ring-2 disabled:opacity-50"
+                        >
+                          {suppliesForSupplier.length === 0 ? (
+                            <option value="">
+                              Няма паставак гэтага пастаўшчыка
+                            </option>
+                          ) : (
+                            suppliesForSupplier.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.date} · #{s.id} · {s.productNumber} паз. ·{' '}
+                                {s.totalQuantity} шт.
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </label>
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
             {error ? (
               <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
                 {error}
@@ -909,18 +1303,31 @@ export default function AcceptReceivedOfferModal({
         overlayClassName="fixed inset-0 z-[120] flex items-center justify-center bg-black/40 p-3 sm:p-4"
         initialSalePrice={lookupSalePrice}
         initialUnitCost={offerCost > 0 ? offerCost : null}
-        initialQuantity="0"
+        initialQuantity={offerQuantityDefault}
+        initialUrl={offer.storefrontUrl?.trim() || null}
+        initialCandidate={odooSeedCandidate}
+        skipInventoryOnCreate
         onClose={() => setNewCardOpen(false)}
         onOpenShopifyManual={() => {
           openShopifyCreate();
           setMode('link');
         }}
         onCreated={(created) => {
+          const sale =
+            created.salePrice > 0 ? roundMoney(created.salePrice) : undefined;
+          const supplyFields = buildSupplyFields(sale);
           onSubmit({
             shopifyProductId: created.shopifyProductId,
             shopifyVariantId: created.shopifyVariantId || undefined,
-            salePrice:
-              created.salePrice > 0 ? roundMoney(created.salePrice) : undefined,
+            salePrice: supplyFields.includeInSupply
+              ? (supplyFields.salePrice ?? sale)
+              : sale,
+            vatRatePercent: vatRate,
+            includeInSupply: supplyFields.includeInSupply,
+            supplyId: supplyFields.supplyId,
+            supplierId: supplyFields.supplierId,
+            supplyDate: supplyFields.supplyDate,
+            supplyNote: supplyFields.supplyNote,
           });
         }}
       />

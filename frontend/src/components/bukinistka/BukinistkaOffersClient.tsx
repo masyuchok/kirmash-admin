@@ -53,6 +53,18 @@ function formatDate(value: string): string {
   });
 }
 
+/** YYYY-MM-DD in Europe/Warsaw — same calendar day as the Дата column. */
+function offerDateKeyWarsaw(value: string): string | null {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Warsaw',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
 function offerOpenUrl(offer: KirmaBukinistkaOffer): string {
   const storefront = offer.storefrontUrl.trim();
   if (storefront) return storefront;
@@ -108,6 +120,8 @@ export default function BukinistkaOffersClient() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
   const [busyId, setBusyId] = useState<number | null>(null);
   const [receiptMode, setReceiptMode] = useState(false);
   const [drafts, setDrafts] = useState<Record<number, ReceiptDraft>>({});
@@ -175,18 +189,33 @@ export default function BukinistkaOffersClient() {
       source = source.filter((row) => isPendingOffer(row));
     }
     const search = searchQuery.trim().toLowerCase();
-    if (!search) return source;
+    const from = dateFrom.trim();
+    const to = dateTo.trim();
     return source.filter((row) => {
-      const haystack = [
-        row.productName,
-        row.productAuthor,
-        row.supplierName ?? '',
-      ]
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(search);
+      if (search) {
+        const haystack = [
+          row.productName,
+          row.productAuthor,
+          row.supplierName ?? '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(search)) return false;
+      }
+      if (from || to) {
+        const day = offerDateKeyWarsaw(row.createdAtUtc);
+        if (!day) return false;
+        if (from && day < from) return false;
+        if (to && day > to) return false;
+      }
+      return true;
     });
-  }, [rows, sentRows, searchQuery, tab, receiptMode]);
+  }, [rows, sentRows, searchQuery, dateFrom, dateTo, tab, receiptMode]);
+
+  const hasActiveFilters =
+    searchQuery.trim().length > 0 ||
+    dateFrom.trim().length > 0 ||
+    dateTo.trim().length > 0;
 
   const inboxPriceChangeCount = useMemo(
     () => rows.filter((row) => row.peerPriceChangePending).length,
@@ -592,26 +621,64 @@ export default function BukinistkaOffersClient() {
         </div>
       ) : null}
 
-      <div className="relative max-w-md">
-        <FiSearch
-          className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-gray-400"
-          aria-hidden
-        />
-        <input
-          type="search"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Пошук па назве, аўтары, пастаўшчыку…"
-          className="w-full rounded-lg border border-gray-200 bg-white py-2 pl-9 pr-9 text-sm text-gray-900 outline-none ring-amber-500/30 focus:border-amber-500 focus:ring-2"
-        />
-        {searchQuery ? (
+      <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+        <div className="relative w-full max-w-md flex-1">
+          <FiSearch
+            className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-gray-400"
+            aria-hidden
+          />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Пошук па назве, аўтары, пастаўшчыку…"
+            className="w-full rounded-lg border border-gray-200 bg-white py-2 pl-9 pr-9 text-sm text-gray-900 outline-none ring-amber-500/30 focus:border-amber-500 focus:ring-2"
+          />
+          {searchQuery ? (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-2 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded text-gray-400 hover:text-gray-700"
+              aria-label="Ачысціць пошук"
+            >
+              <FiX className="size-4" aria-hidden />
+            </button>
+          ) : null}
+        </div>
+        <label className="block space-y-1">
+          <span className="text-xs font-medium uppercase tracking-wide text-gray-500">
+            Дата ад
+          </span>
+          <input
+            type="date"
+            value={dateFrom}
+            onChange={(e) => setDateFrom(e.target.value)}
+            className="block w-full min-w-[10.5rem] rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 outline-none ring-amber-500/30 focus:border-amber-500 focus:ring-2"
+          />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-xs font-medium uppercase tracking-wide text-gray-500">
+            Дата да
+          </span>
+          <input
+            type="date"
+            value={dateTo}
+            min={dateFrom || undefined}
+            onChange={(e) => setDateTo(e.target.value)}
+            className="block w-full min-w-[10.5rem] rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 outline-none ring-amber-500/30 focus:border-amber-500 focus:ring-2"
+          />
+        </label>
+        {dateFrom || dateTo ? (
           <button
             type="button"
-            onClick={() => setSearchQuery('')}
-            className="absolute right-2 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded text-gray-400 hover:text-gray-700"
-            aria-label="Ачысціць пошук"
+            onClick={() => {
+              setDateFrom('');
+              setDateTo('');
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-600 transition hover:border-amber-400 hover:text-amber-800"
           >
-            <FiX className="size-4" aria-hidden />
+            <FiX className="size-3.5" aria-hidden />
+            Скінуць дату
           </button>
         ) : null}
       </div>
@@ -626,7 +693,9 @@ export default function BukinistkaOffersClient() {
         </p>
       ) : visibleRows.length === 0 ? (
         <p className="rounded-lg border border-dashed border-gray-200 bg-white px-4 py-10 text-center text-sm text-gray-500">
-          Пакуль няма прапаноў.
+          {hasActiveFilters
+            ? 'Нічога не знойдзена па пошуку або даце.'
+            : 'Пакуль няма прапаноў.'}
         </p>
       ) : (
         <div className="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">

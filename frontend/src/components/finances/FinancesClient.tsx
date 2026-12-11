@@ -49,6 +49,16 @@ function todayIso(): string {
   return `${y}-${m}-${day}`;
 }
 
+/** Accepts "2037.60", "2037,60", "2 037,60", "2\u00A0037,60". */
+function parseAmountInput(raw: string): number {
+  const normalized = raw
+    .trim()
+    .replace(/[\s\u00A0]/g, '')
+    .replace(',', '.');
+  if (!normalized) return Number.NaN;
+  return Number(normalized);
+}
+
 function formatIsoDate(iso: string): string {
   if (!iso) return '—';
   const [y, m, d] = iso.split('-');
@@ -69,6 +79,7 @@ type MovementFieldsState = {
   kind: FinanceMovementKind;
   amount: string;
   description: string;
+  includeInExpenses: boolean;
 };
 
 type MovementFormState = MovementFieldsState & {
@@ -80,9 +91,13 @@ const emptyMovementForm = (): MovementFormState => ({
   amount: '',
   description: '',
   movementDate: todayIso(),
+  includeInExpenses: true,
 });
 
-type RecurringFormState = MovementFieldsState & {
+type RecurringFormState = {
+  kind: FinanceMovementKind;
+  amount: string;
+  description: string;
   dayOfMonth: string;
   startDate: string;
   endDate: string;
@@ -236,15 +251,16 @@ export default function FinancesClient() {
       amount: String(row.amount),
       description: row.description,
       movementDate: row.movementDate,
+      includeInExpenses: row.includeInExpenses,
     });
     setMovementFormOpen(true);
   };
 
   const submitMovement = async () => {
     if (activePersonId == null) return;
-    const amount = Number(movementForm.amount.replace(',', '.'));
+    const amount = parseAmountInput(movementForm.amount);
     if (!Number.isFinite(amount) || amount <= 0) {
-      setError('Увядзіце карэктную суму.');
+      setError('Увядзіце карэктную суму (напр. 2037,60).');
       return;
     }
     if (!movementForm.description.trim()) {
@@ -255,12 +271,15 @@ export default function FinancesClient() {
     setSaving(true);
     setError(null);
     try {
+      const includeInExpenses =
+        movementForm.kind === 'payment' ? movementForm.includeInExpenses : true;
       if (editingMovement) {
         await updateFinanceMovement(editingMovement.id, {
           kind: movementForm.kind,
           amount,
           description: movementForm.description.trim(),
           movementDate: movementForm.movementDate,
+          includeInExpenses,
         });
       } else {
         await createFinanceMovement({
@@ -269,6 +288,7 @@ export default function FinancesClient() {
           amount,
           description: movementForm.description.trim(),
           movementDate: movementForm.movementDate,
+          includeInExpenses,
         });
       }
       setMovementFormOpen(false);
@@ -329,10 +349,10 @@ export default function FinancesClient() {
 
   const submitRecurring = async () => {
     if (activePersonId == null) return;
-    const amount = Number(recurringForm.amount.replace(',', '.'));
+    const amount = parseAmountInput(recurringForm.amount);
     const day = Number(recurringForm.dayOfMonth);
     if (!Number.isFinite(amount) || amount <= 0) {
-      setError('Увядзіце карэктную суму.');
+      setError('Увядзіце карэктную суму (напр. 2037,60).');
       return;
     }
     if (!recurringForm.description.trim()) {
@@ -551,6 +571,7 @@ export default function FinancesClient() {
           onClose={() => setMovementFormOpen(false)}
           onSubmit={() => void submitMovement()}
           saving={saving}
+          error={error}
         >
           <MovementFields
             form={movementForm}
@@ -569,6 +590,7 @@ export default function FinancesClient() {
           onClose={() => setRecurringFormOpen(false)}
           onSubmit={() => void submitRecurring()}
           saving={saving}
+          error={error}
         >
           <MovementFields
             form={recurringForm}
@@ -899,6 +921,15 @@ function MovementsHistory({
                                         рэгулярны
                                       </span>
                                     )}
+                                    {row.kind === 'payment' &&
+                                      !row.includeInExpenses && (
+                                        <span
+                                          className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600"
+                                          title="Не ўлічваецца ў расходах справаздачы"
+                                        >
+                                          не ў расходах
+                                        </span>
+                                      )}
                                     {row.isVatAutoPayment &&
                                       row.isVatAmountLocked && (
                                         <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
@@ -1052,12 +1083,20 @@ function MovementFields({
   onChange,
   hideDate,
 }: {
-  form: MovementFieldsState & { movementDate?: string };
+  form: (MovementFieldsState | RecurringFormState) & {
+    movementDate?: string;
+    includeInExpenses?: boolean;
+  };
   onChange: (
-    patch: Partial<MovementFieldsState & { movementDate?: string }>
+    patch: Partial<
+      MovementFieldsState & RecurringFormState & { movementDate?: string }
+    >
   ) => void;
   hideDate?: boolean;
 }) {
+  const showIncludeInExpenses =
+    form.kind === 'payment' && typeof form.includeInExpenses === 'boolean';
+
   return (
     <div className="space-y-3">
       <label className="block text-sm font-medium text-gray-700">
@@ -1106,6 +1145,23 @@ function MovementFields({
           />
         </label>
       )}
+      {showIncludeInExpenses && (
+        <label className="flex items-start gap-2.5 text-sm text-gray-700">
+          <input
+            type="checkbox"
+            checked={form.includeInExpenses === true}
+            onChange={(e) => onChange({ includeInExpenses: e.target.checked })}
+            className="mt-0.5 size-4 rounded border-gray-300 accent-primary"
+          />
+          <span>
+            <span className="font-medium">Улічваць у расходах</span>
+            <span className="mt-0.5 block text-xs text-gray-500">
+              Знімае прыбытак у справаздачы. Зніміце галачку для пераводаў паміж
+              рахункамі.
+            </span>
+          </span>
+        </label>
+      )}
     </div>
   );
 }
@@ -1116,12 +1172,14 @@ function FormModal({
   onClose,
   onSubmit,
   saving,
+  error,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
   onSubmit: () => void;
   saving: boolean;
+  error?: string | null;
 }) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
@@ -1136,6 +1194,11 @@ function FormModal({
             <FiX className="size-5" />
           </button>
         </div>
+        {error ? (
+          <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">
+            {error}
+          </div>
+        ) : null}
         <div className="space-y-3">{children}</div>
         <div className="mt-5 flex justify-end gap-2">
           <button

@@ -82,6 +82,7 @@ function buildCreatedProductStub(created: {
       : [],
     supplierPrices: [],
     overpaidLines: [],
+    vatRatePercent: 5,
   };
 }
 
@@ -646,107 +647,118 @@ export default function SupplyProductPickerClient({
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100 bg-white">
-                {pickerLines.map(({ product: row, variant, lineKey }) => (
-                  <tr key={lineKey} className="transition hover:bg-gray-50/80">
-                    <td className="px-4 py-3.5">
-                      <input
-                        type="checkbox"
-                        className="size-4 rounded border-gray-300 accent-primary focus:ring-primary"
-                        checked={selectedIds.includes(lineKey)}
-                        onChange={() => toggleLine(lineKey)}
-                      />
-                    </td>
-                    <td className="px-6 py-3.5 font-medium text-gray-900">
-                      <div className="flex items-start gap-3">
-                        {row.mainImageUrl ? (
-                          <a
-                            href={row.mainImageUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="shrink-0"
-                          >
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
-                            <img
-                              src={row.mainImageUrl}
-                              alt=""
-                              className="size-12 rounded-lg object-cover"
-                            />
-                          </a>
-                        ) : null}
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span>
-                              {formatProductNameWithAuthor(
-                                row.productName,
-                                row.productAuthor
-                              )}
-                              {variant?.variantName
-                                ? ` · ${variant.variantName}`
-                                : ''}
-                            </span>
-                            {row.productAdminUrl ? (
-                              <a
-                                href={row.productAdminUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex text-gray-400 hover:text-primary"
-                                title="Адкрыць у Shopify"
-                              >
-                                <FiExternalLink className="size-3.5" />
-                              </a>
+                {pickerLines.map(({ product: row, variant, lineKey }) => {
+                  const rowImageUrl =
+                    variant?.imageUrl?.trim() || row.mainImageUrl || null;
+                  return (
+                    <tr
+                      key={lineKey}
+                      className="transition hover:bg-gray-50/80"
+                    >
+                      <td className="px-4 py-3.5">
+                        <input
+                          type="checkbox"
+                          className="size-4 rounded border-gray-300 accent-primary focus:ring-primary"
+                          checked={selectedIds.includes(lineKey)}
+                          onChange={() => toggleLine(lineKey)}
+                        />
+                      </td>
+                      <td className="px-6 py-3.5 font-medium text-gray-900">
+                        <div className="flex items-start gap-3">
+                          {rowImageUrl ? (
+                            <a
+                              href={rowImageUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="shrink-0"
+                            >
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={rowImageUrl}
+                                alt=""
+                                className="size-12 rounded-lg object-cover"
+                              />
+                            </a>
+                          ) : null}
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span>
+                                {formatProductNameWithAuthor(
+                                  row.productName,
+                                  row.productAuthor
+                                )}
+                                {variant?.variantName
+                                  ? ` · ${variant.variantName}`
+                                  : ''}
+                              </span>
+                              {row.productAdminUrl ? (
+                                <a
+                                  href={row.productAdminUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex text-gray-400 hover:text-primary"
+                                  title="Адкрыць у Shopify"
+                                >
+                                  <FiExternalLink className="size-3.5" />
+                                </a>
+                              ) : null}
+                            </div>
+                            {row.productType ? (
+                              <p className="mt-0.5 text-xs font-normal text-gray-500">
+                                {row.productType}
+                              </p>
                             ) : null}
                           </div>
-                          {row.productType ? (
-                            <p className="mt-0.5 text-xs font-normal text-gray-500">
-                              {row.productType}
-                            </p>
-                          ) : null}
                         </div>
-                      </div>
-                    </td>
-                    <td className="px-4 py-3.5 text-center">
-                      {(() => {
-                        const raw = draftQuantities[lineKey] ?? '';
-                        const parsed = Number(raw);
-                        const isReturn = Number.isFinite(parsed) && parsed < 0;
-                        const maxReturnable = getMaxReturnableQuantity(lineKey);
-                        return (
-                          <input
-                            type="number"
-                            value={raw}
-                            onChange={(e) =>
-                              updateQuantity(lineKey, readFieldValue(e))
-                            }
-                            onFocus={() => {
-                              if (!selectedIds.includes(lineKey)) {
-                                setSelectedIds((prev) => [...prev, lineKey]);
+                      </td>
+                      <td className="px-4 py-3.5 text-center">
+                        {(() => {
+                          const raw = draftQuantities[lineKey] ?? '';
+                          const parsed = Number(raw);
+                          const isReturn =
+                            Number.isFinite(parsed) && parsed < 0;
+                          const maxReturnable =
+                            getMaxReturnableQuantity(lineKey);
+                          return (
+                            <input
+                              type="number"
+                              value={raw}
+                              onChange={(e) =>
+                                updateQuantity(lineKey, readFieldValue(e))
                               }
-                              setDraftQuantities((prev) =>
-                                prev[lineKey]
-                                  ? prev
-                                  : { ...prev, [lineKey]: '1' }
-                              );
-                            }}
-                            title={
-                              maxReturnable > 0
-                                ? `Можна ўвесці ад -${maxReturnable} (вяртанне пастаўшчыку)`
-                                : undefined
-                            }
-                            className={`mx-auto w-20 rounded-lg border bg-white px-2.5 py-1.5 text-sm text-gray-900 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/25 ${
-                              isReturn ? 'border-amber-300' : 'border-gray-200'
-                            }`}
-                            placeholder="0"
-                          />
-                        );
-                      })()}
-                    </td>
-                    <td className="px-6 py-3.5 text-right tabular-nums text-gray-700">
-                      {variant
-                        ? variant.quantityInStock
-                        : row.shopifyQuantityInStock}
-                    </td>
-                  </tr>
-                ))}
+                              onFocus={() => {
+                                if (!selectedIds.includes(lineKey)) {
+                                  setSelectedIds((prev) => [...prev, lineKey]);
+                                }
+                                setDraftQuantities((prev) =>
+                                  prev[lineKey]
+                                    ? prev
+                                    : { ...prev, [lineKey]: '1' }
+                                );
+                              }}
+                              title={
+                                maxReturnable > 0
+                                  ? `Можна ўвесці ад -${maxReturnable} (вяртанне пастаўшчыку)`
+                                  : undefined
+                              }
+                              className={`mx-auto w-20 rounded-lg border bg-white px-2.5 py-1.5 text-sm text-gray-900 focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/25 ${
+                                isReturn
+                                  ? 'border-amber-300'
+                                  : 'border-gray-200'
+                              }`}
+                              placeholder="0"
+                            />
+                          );
+                        })()}
+                      </td>
+                      <td className="px-6 py-3.5 text-right tabular-nums text-gray-700">
+                        {variant
+                          ? variant.quantityInStock
+                          : row.shopifyQuantityInStock}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

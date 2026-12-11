@@ -18,6 +18,7 @@ public sealed class KirmaBukinistkaOfferService
     private readonly OdooProductService _odooProducts;
     private readonly OdooStockReceiptService _odooReceipts;
     private readonly ShopifyInventoryService _shopifyInventory;
+    private readonly ShopifyGraphqlClient _shopifyGraphql;
 
     public KirmaBukinistkaOfferService(
         AppDbContext db,
@@ -26,7 +27,8 @@ public sealed class KirmaBukinistkaOfferService
         IConfiguration config,
         OdooProductService odooProducts,
         OdooStockReceiptService odooReceipts,
-        ShopifyInventoryService shopifyInventory )
+        ShopifyInventoryService shopifyInventory,
+        ShopifyGraphqlClient shopifyGraphql )
     {
         _db = db;
         _http = http;
@@ -35,6 +37,7 @@ public sealed class KirmaBukinistkaOfferService
         _odooProducts = odooProducts;
         _odooReceipts = odooReceipts;
         _shopifyInventory = shopifyInventory;
+        _shopifyGraphql = shopifyGraphql;
     }
 
     public async Task<KirmaBukinistkaOfferDto> CreateAsync( KirmaBukinistkaOfferCreateRequest request )
@@ -69,6 +72,10 @@ public sealed class KirmaBukinistkaOfferService
         string variantId = string.IsNullOrWhiteSpace( request.ShopifyVariantId )
             ? string.Empty
             : ShopifyIds.NormalizeVariantId( request.ShopifyVariantId.Trim() );
+        if (string.IsNullOrWhiteSpace( variantId ))
+        {
+            variantId = await ResolveDefaultShopifyVariantIdAsync( session, productId );
+        }
 
         string adminUrl = (request.ProductAdminUrl ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace( adminUrl ))
@@ -275,10 +282,46 @@ public sealed class KirmaBukinistkaOfferService
             .Take( 1000 )
             .ToListAsync();
 
-        return await EnrichBukinistkaSalePricesFromOdooAsync(
-            await EnrichProductAuthorsFromOdooAsync(
-                await EnrichPublisherNamesFromOdooAsync(
-                    await EnrichShopifySalePricesAsync( await MapDtosAsync( rows ) ) ) ) );
+        List<KirmaBukinistkaOfferDto> dtos = await MapDtosAsync( rows );
+
+        // Prefer price already stored on accept — avoids Odoo round-trip for most rows.
+        foreach (KirmaBukinistkaOfferDto dto in dtos)
+        {
+            if ((dto.BukinistkaSalePrice is null || dto.BukinistkaSalePrice <= 0m)
+                && dto.AcceptedListPrice is decimal accepted
+                && accepted > 0m)
+            {
+                dto.BukinistkaSalePrice = accepted;
+            }
+        }
+
+        // Soft enrich from Odoo (authors / publishers / list prices). Budgeted so a slow
+        // Odoo cannot 504 the Next proxy. Shopify sale prices are filled by the client
+        // from /products — EnrichShopifySalePricesAsync is N Shopify GETs and was the
+        // main cause of gateway timeouts on this list.
+        using CancellationTokenSource enrichCts = new( TimeSpan.FromSeconds( 12 ) );
+        try
+        {
+            Task enrich = Task.WhenAll(
+                EnrichPublisherNamesFromOdooAsync( dtos, enrichCts.Token ),
+                EnrichProductAuthorsFromOdooAsync( dtos, enrichCts.Token ),
+                EnrichBukinistkaSalePricesFromOdooAsync( dtos, enrichCts.Token ) );
+            Task winner = await Task.WhenAny( enrich, Task.Delay( TimeSpan.FromSeconds( 12 ) ) );
+            if (winner == enrich)
+            {
+                await enrich;
+            }
+            else
+            {
+                enrichCts.Cancel();
+            }
+        }
+        catch
+        {
+            // List must still return; missing enrich fields show as "—".
+        }
+
+        return dtos;
     }
 
     public async Task<int> CountPendingForKirmaAsync()
@@ -803,7 +846,8 @@ public sealed class KirmaBukinistkaOfferService
         DateTime utcNow,
         CancellationToken cancellationToken = default )
     {
-        if (odooPosOrderLineId <= 0 || odooProductId <= 0 || quantity <= 0)
+        // Line id may be negative for stock.move fallbacks (WH/POS, WH/OUT).
+        if (odooPosOrderLineId == 0 || odooProductId <= 0 || quantity <= 0)
         {
             return 0;
         }
@@ -914,6 +958,10 @@ public sealed class KirmaBukinistkaOfferService
         string variantId = string.IsNullOrWhiteSpace( request.ShopifyVariantId )
             ? string.Empty
             : ShopifyIds.NormalizeVariantId( request.ShopifyVariantId.Trim() );
+        if (string.IsNullOrWhiteSpace( variantId ))
+        {
+            variantId = await ResolveDefaultShopifyVariantIdAsync( session, productId );
+        }
 
         KirmaBukinistkaOffer? row = await _db.KirmaBukinistkaOffers
             .FirstOrDefaultAsync( x => x.Id == id, cancellationToken );
@@ -960,16 +1008,15 @@ public sealed class KirmaBukinistkaOfferService
         {
             // Assignment → like Kirma consignment at Buk: set Odoo owner, keep Odoo qty,
             // +Shopify so POS can −Shopify, own-buffer for remaining Buk stock.
+            // Use SyncLogin — Kirma admin has no Bukinistka JWT cookie.
             OdooProductService.OdooProductSnapshot snapshot =
-                await _odooProducts.GetProductSnapshotAsync(
-                    httpRequest,
+                await _odooProducts.GetProductSnapshotWithSyncSessionAsync(
                     odooProductId,
                     cancellationToken );
             int qtyBefore = (int)Math.Floor( snapshot.QuantityInStock );
             int bufferBefore = Math.Max( 0, qtyBefore - row.Quantity );
 
-            await _odooProducts.SetKirmaOwnerCompanyAsync(
-                httpRequest,
+            await _odooProducts.SetKirmaOwnerCompanyWithSyncSessionAsync(
                 odooProductId,
                 cancellationToken );
 
@@ -1049,6 +1096,29 @@ public sealed class KirmaBukinistkaOfferService
         row.StorefrontUrl = await TryBuildStorefrontUrlAsync( session, productId ) ?? row.StorefrontUrl;
         row.Status = KirmaBukinistkaOfferStatuses.Accepted;
         row.AcceptedAtUtc = DateTime.UtcNow;
+
+        decimal vatRate = request.VatRatePercent == 23m ? 23m : 5m;
+        await UpsertProductVatRateAsync( productId, vatRate, cancellationToken );
+
+        int? createdOrLinkedSupplyId = null;
+        if (request.IncludeInSupply)
+        {
+            if (!row.IsAssignment)
+            {
+                throw new InvalidOperationException(
+                    "Пастаўку з прыёмкі можна стварыць толькі для назначэння." );
+            }
+
+            createdOrLinkedSupplyId = await AppendAssignmentSupplyLineAsync(
+                row,
+                productId,
+                variantId,
+                request,
+                vatRate,
+                request.SalePrice,
+                cancellationToken );
+        }
+
         await _db.SaveChangesAsync( cancellationToken );
 
         ProductLedgerService.InvalidateSoldByLineCache();
@@ -1058,7 +1128,200 @@ public sealed class KirmaBukinistkaOfferService
             ShopifySyncWarning = syncWarnings.Count > 0
                 ? string.Join( " ", syncWarnings )
                 : null,
+            SupplyId = createdOrLinkedSupplyId,
         };
+    }
+
+    /// <summary>
+    /// Records assignment qty in a Kirma supply without touching Shopify inventory again.
+    /// </summary>
+    private async Task<int> AppendAssignmentSupplyLineAsync(
+        KirmaBukinistkaOffer offer,
+        string shopifyProductId,
+        string shopifyVariantId,
+        KirmaBukinistkaOfferAcceptByKirmaRequest request,
+        decimal vatRatePercent,
+        decimal? salePriceOverride,
+        CancellationToken cancellationToken )
+    {
+        Supply supply;
+        if (request.SupplyId is int existingId && existingId > 0)
+        {
+            supply = await _db.Supplies
+                .Include( s => s.SupplyProducts )
+                .FirstOrDefaultAsync( s => s.Id == existingId, cancellationToken )
+                ?? throw new InvalidOperationException( "Пастаўка не знойдзена." );
+        }
+        else
+        {
+            int supplierId = request.SupplierId ?? 0;
+            if (supplierId <= 0)
+            {
+                supplierId = await ResolveDefaultBukinistkaSupplierIdAsync( cancellationToken );
+            }
+
+            bool supplierExists = await _db.Suppliers
+                .AsNoTracking()
+                .AnyAsync( s => s.Id == supplierId, cancellationToken );
+            if (!supplierExists)
+            {
+                throw new InvalidOperationException( "Пастаўшчык не знойдзены." );
+            }
+
+            DateOnly supplyDate = request.SupplyDate
+                ?? DateOnly.FromDateTime( DateTime.UtcNow );
+
+            string note = (request.SupplyNote ?? string.Empty).Trim();
+            if (note.Length > 2000)
+            {
+                note = note[..2000];
+            }
+
+            supply = new Supply
+            {
+                SupplierId = supplierId,
+                Date = supplyDate,
+                Note = note,
+            };
+            _db.Supplies.Add( supply );
+            await _db.SaveChangesAsync( cancellationToken );
+        }
+
+        decimal supplierPrice = Math.Round( offer.GrossUnitCost, 2, MidpointRounding.AwayFromZero );
+        decimal salePrice = salePriceOverride.HasValue && salePriceOverride.Value > 0m
+            ? Math.Round( salePriceOverride.Value, 2, MidpointRounding.AwayFromZero )
+            : 0m;
+
+        decimal marginPercent = CalcMarginPercentFromGross(
+            supplierPrice,
+            salePrice,
+            vatRatePercent );
+
+        supply.SupplyProducts.Add( new SupplyProduct
+        {
+            ShopifyProductId = shopifyProductId,
+            ShopifyVariantId = shopifyVariantId ?? string.Empty,
+            ProductTitle = string.IsNullOrWhiteSpace( offer.ProductName )
+                ? $"Offer #{offer.Id}"
+                : offer.ProductName.Trim(),
+            ProductAuthor = (offer.ProductAuthor ?? string.Empty).Trim(),
+            Quantity = offer.Quantity,
+            SupplierPrice = supplierPrice,
+            VatRatePercent = vatRatePercent,
+            MarginPercent = marginPercent,
+            SalePrice = salePrice,
+            // Accept already applied +qty to Shopify.
+            SyncWithShopify = false,
+            IsReturnFinalized = false,
+        } );
+
+        return supply.Id;
+    }
+
+    private async Task<int> ResolveDefaultBukinistkaSupplierIdAsync(
+        CancellationToken cancellationToken )
+    {
+        string? raw = _config["Bukinistka:KirmaSupplierIds"];
+        if (!string.IsNullOrWhiteSpace( raw ))
+        {
+            foreach (string part in raw.Split(
+                         ',',
+                         StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries ))
+            {
+                if (!int.TryParse( part, out int id ) || id <= 0)
+                {
+                    continue;
+                }
+
+                bool exists = await _db.Suppliers
+                    .AsNoTracking()
+                    .AnyAsync( s => s.Id == id, cancellationToken );
+                if (exists)
+                {
+                    return id;
+                }
+            }
+        }
+
+        Supplier? byName = await _db.Suppliers
+            .AsNoTracking()
+            .Where( s =>
+                s.Name.ToLower().Contains( "букін" )
+                || s.Name.ToLower().Contains( "bukin" ) )
+            .OrderBy( s => s.Id )
+            .FirstOrDefaultAsync( cancellationToken );
+
+        if (byName?.Id is int supplierId && supplierId > 0)
+        {
+            return supplierId;
+        }
+
+        throw new InvalidOperationException(
+            "Пастаўшчык Букіністка не знойдзены. Выберыце пастаўшчыка ўручную або наладзьце Bukinistka:KirmaSupplierIds." );
+    }
+
+    private static decimal CalcMarginPercentFromGross(
+        decimal supplierGross,
+        decimal saleGross,
+        decimal vatRatePercent )
+    {
+        if (saleGross <= 0m)
+        {
+            return 0m;
+        }
+
+        decimal rate = vatRatePercent > 0m ? vatRatePercent : 0m;
+        decimal netCost = supplierGross;
+        if (rate > 0m && supplierGross > 0m)
+        {
+            decimal vatPart = Math.Round(
+                ( supplierGross * rate ) / ( 100m + rate ),
+                2,
+                MidpointRounding.AwayFromZero );
+            netCost = Math.Round( supplierGross - vatPart, 2, MidpointRounding.AwayFromZero );
+        }
+
+        decimal saleNet = rate > 0m
+            ? Math.Round( ( saleGross * 100m ) / ( 100m + rate ), 2, MidpointRounding.AwayFromZero )
+            : saleGross;
+
+        if (saleNet <= 0m)
+        {
+            return 0m;
+        }
+
+        return Math.Round( ( ( saleNet - netCost ) / saleNet ) * 100m, 0, MidpointRounding.AwayFromZero );
+    }
+
+    private async Task UpsertProductVatRateAsync(
+        string shopifyProductId,
+        decimal vatRatePercent,
+        CancellationToken cancellationToken )
+    {
+        string normalizedId = ShopifyIds.NormalizeProductId( shopifyProductId );
+        if (string.IsNullOrWhiteSpace( normalizedId ))
+        {
+            return;
+        }
+
+        decimal rate = vatRatePercent == 5m ? 5m : 23m;
+        ProductVatRate? existing = await _db.ProductVatRates
+            .FirstOrDefaultAsync( x => x.ShopifyProductId == normalizedId, cancellationToken );
+        DateTime now = DateTime.UtcNow;
+        if (existing is null)
+        {
+            _db.ProductVatRates.Add( new ProductVatRate
+            {
+                ShopifyProductId = normalizedId,
+                VatRatePercent = rate,
+                UpdatedAtUtc = now
+            } );
+        }
+        else
+        {
+            existing.VatRatePercent = rate;
+            existing.UpdatedAtUtc = now;
+        }
     }
 
     private static string FormatShopifyPriceSyncWarning( Exception ex )
@@ -1095,6 +1358,23 @@ public sealed class KirmaBukinistkaOfferService
                 row.OdooProductId.Value,
                 cancellationToken );
 
+        int? odooQtyInStock = null;
+        try
+        {
+            OdooProductService.OdooProductSnapshot snapshot =
+                await _odooProducts.GetProductSnapshotWithSyncSessionAsync(
+                    row.OdooProductId.Value,
+                    cancellationToken );
+            if (snapshot.QuantityInStock > 0m)
+            {
+                odooQtyInStock = (int)Math.Floor( snapshot.QuantityInStock );
+            }
+        }
+        catch
+        {
+            // Preview still works without live stock; frontend falls back to offer.Quantity.
+        }
+
         decimal? odooListPrice = odoo.ListPrice > 0m
             ? Math.Round( odoo.ListPrice, 2, MidpointRounding.AwayFromZero )
             : null;
@@ -1105,6 +1385,8 @@ public sealed class KirmaBukinistkaOfferService
             ProductAuthor = odoo.Author ?? (row.ProductAuthor ?? string.Empty).Trim(),
             GrossUnitCost = Math.Round( row.GrossUnitCost, 2, MidpointRounding.AwayFromZero ),
             OdooListPrice = odooListPrice,
+            OdooQuantityInStock = odooQtyInStock,
+            OfferQuantity = row.Quantity,
             Vendor = odoo.PublisherName ?? row.SupplierName,
             ProductType = ShopifyInventoryService.DefaultBookProductType,
             BarcodeDigits = odoo.BarcodeDigits,
@@ -2364,16 +2646,16 @@ public sealed class KirmaBukinistkaOfferService
             return false;
         }
 
-        if (string.IsNullOrWhiteSpace( shopifyVariantId )
-            || string.IsNullOrWhiteSpace( offer.ShopifyVariantId ))
-        {
-            return true;
-        }
+        string offerVariant = string.IsNullOrWhiteSpace( offer.ShopifyVariantId )
+            ? string.Empty
+            : ShopifyIds.NormalizeVariantId( offer.ShopifyVariantId.Trim() );
+        string saleVariant = string.IsNullOrWhiteSpace( shopifyVariantId )
+            ? string.Empty
+            : ShopifyIds.NormalizeVariantId( shopifyVariantId.Trim() );
 
-        return string.Equals(
-            ShopifyIds.NormalizeVariantId( offer.ShopifyVariantId ),
-            shopifyVariantId,
-            StringComparison.OrdinalIgnoreCase );
+        // Variant-strict: Процяг sale must not consume a Крыжык offer (and vice versa).
+        // Empty↔empty still matches for single-SKU / legacy rows without a variant id.
+        return string.Equals( offerVariant, saleVariant, StringComparison.OrdinalIgnoreCase );
     }
 
     private async Task<(string ProductId, string VariantId)> TryResolveShopifyIdsForOdooProductAsync(
@@ -2787,18 +3069,16 @@ public sealed class KirmaBukinistkaOfferService
 
         JsonElement? selectedVariant = null;
         string wantedVariantId = (offer.ShopifyVariantId ?? string.Empty).Trim();
+        long? wantedVariantNumericId = ShopifyIds.TryParseNumericVariantId( wantedVariantId );
         if (product.TryGetProperty( "variants", out JsonElement variants )
             && variants.ValueKind == JsonValueKind.Array)
         {
             foreach (JsonElement variant in variants.EnumerateArray())
             {
-                if (!string.IsNullOrWhiteSpace( wantedVariantId )
+                if (wantedVariantNumericId is long wantedId
                     && variant.TryGetProperty( "id", out JsonElement idEl )
                     && idEl.ValueKind == JsonValueKind.Number
-                    && string.Equals(
-                        idEl.GetInt64().ToString(),
-                        wantedVariantId,
-                        StringComparison.Ordinal ))
+                    && idEl.GetInt64() == wantedId)
                 {
                     selectedVariant = variant;
                     break;
@@ -2850,7 +3130,14 @@ public sealed class KirmaBukinistkaOfferService
             }
         }
 
-        List<string> imageUrls = ExtractShopifyImageUrls( product );
+        List<string> imageUrls = await ResolveShopifyImageUrlsAsync(
+            shop,
+            accessToken,
+            product,
+            selectedVariant,
+            wantedVariantId,
+            offer.MainImageUrl,
+            cancellationToken );
         string? descriptionHtml = ReadJsonString( product, "body_html" );
         if (string.IsNullOrWhiteSpace( descriptionHtml ))
         {
@@ -2868,9 +3155,167 @@ public sealed class KirmaBukinistkaOfferService
             imageUrls );
     }
 
-    private static List<string> ExtractShopifyImageUrls( JsonElement product )
+    /// <summary>
+    /// Resolve photos for the offered variant: REST image_id/variant_ids, then GraphQL media,
+    /// then offer MainImageUrl, then the full product gallery.
+    /// </summary>
+    private async Task<List<string>> ResolveShopifyImageUrlsAsync(
+        string shop,
+        string accessToken,
+        JsonElement product,
+        JsonElement? selectedVariant,
+        string? wantedVariantId,
+        string? offerMainImageUrl,
+        CancellationToken cancellationToken )
     {
-        List<(int Position, string Url)> images = new();
+        List<string> restScoped = ExtractShopifyImageUrls(
+            product,
+            selectedVariant,
+            wantedVariantId,
+            out bool variantScoped );
+
+        if (variantScoped && restScoped.Count > 0)
+        {
+            return PrependPreferredImage( restScoped, offerMainImageUrl );
+        }
+
+        if (!string.IsNullOrWhiteSpace( wantedVariantId ))
+        {
+            List<string> graphqlUrls = await TryFetchVariantMediaUrlsAsync(
+                shop,
+                accessToken,
+                wantedVariantId,
+                cancellationToken );
+            if (graphqlUrls.Count > 0)
+            {
+                return PrependPreferredImage( graphqlUrls, offerMainImageUrl );
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace( offerMainImageUrl ))
+        {
+            return PrependPreferredImage( restScoped, offerMainImageUrl );
+        }
+
+        return restScoped;
+    }
+
+    private static List<string> PrependPreferredImage(
+        IReadOnlyList<string> urls,
+        string? preferredUrl )
+    {
+        List<string> result = urls
+            .Where( u => !string.IsNullOrWhiteSpace( u ) )
+            .Select( u => u.Trim() )
+            .Distinct( StringComparer.OrdinalIgnoreCase )
+            .ToList();
+
+        if (string.IsNullOrWhiteSpace( preferredUrl ))
+        {
+            return result;
+        }
+
+        string preferred = preferredUrl.Trim();
+        result.RemoveAll( u => string.Equals( u, preferred, StringComparison.OrdinalIgnoreCase ) );
+        result.Insert( 0, preferred );
+        return result;
+    }
+
+    private async Task<List<string>> TryFetchVariantMediaUrlsAsync(
+        string shop,
+        string accessToken,
+        string variantId,
+        CancellationToken cancellationToken )
+    {
+        long? numericId = ShopifyIds.TryParseNumericVariantId( variantId );
+        if (numericId is null || numericId <= 0)
+        {
+            return new List<string>();
+        }
+
+        string gid = $"gid://shopify/ProductVariant/{numericId.Value}";
+        (bool success, JsonDocument? document, string? _) = await _shopifyGraphql.TryExecuteAsync(
+            shop,
+            accessToken,
+            ShopifyGraphqlQueries.ProductVariantMedia,
+            new { id = gid },
+            cancellationToken );
+
+        if (!success || document is null)
+        {
+            return new List<string>();
+        }
+
+        using (document)
+        {
+            if (!document.RootElement.TryGetProperty( "data", out JsonElement data )
+                || !data.TryGetProperty( "productVariant", out JsonElement variantNode )
+                || variantNode.ValueKind != JsonValueKind.Object)
+            {
+                return new List<string>();
+            }
+
+            List<string> urls = new();
+            void TryAdd( string? url )
+            {
+                if (string.IsNullOrWhiteSpace( url ))
+                {
+                    return;
+                }
+
+                string trimmed = url.Trim();
+                if (!urls.Contains( trimmed, StringComparer.OrdinalIgnoreCase ))
+                {
+                    urls.Add( trimmed );
+                }
+            }
+
+            if (variantNode.TryGetProperty( "image", out JsonElement imageEl )
+                && imageEl.ValueKind == JsonValueKind.Object
+                && imageEl.TryGetProperty( "url", out JsonElement imageUrlEl )
+                && imageUrlEl.ValueKind == JsonValueKind.String)
+            {
+                TryAdd( imageUrlEl.GetString() );
+            }
+
+            if (variantNode.TryGetProperty( "media", out JsonElement mediaEl )
+                && mediaEl.ValueKind == JsonValueKind.Object
+                && mediaEl.TryGetProperty( "nodes", out JsonElement nodesEl )
+                && nodesEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement node in nodesEl.EnumerateArray())
+                {
+                    if (node.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    if (node.TryGetProperty( "image", out JsonElement mediaImageEl )
+                        && mediaImageEl.ValueKind == JsonValueKind.Object
+                        && mediaImageEl.TryGetProperty( "url", out JsonElement mediaUrlEl )
+                        && mediaUrlEl.ValueKind == JsonValueKind.String)
+                    {
+                        TryAdd( mediaUrlEl.GetString() );
+                    }
+                }
+            }
+
+            return urls;
+        }
+    }
+
+    /// <summary>
+    /// Prefer images linked to the offered Shopify variant (image_id / variant_ids).
+    /// When nothing is linked to the variant, returns the full gallery and variantScoped=false.
+    /// </summary>
+    private static List<string> ExtractShopifyImageUrls(
+        JsonElement product,
+        JsonElement? selectedVariant,
+        string? wantedVariantId,
+        out bool variantScoped )
+    {
+        variantScoped = false;
+        List<(long Id, int Position, string Url, HashSet<long> VariantIds)> images = new();
         if (product.TryGetProperty( "images", out JsonElement imagesEl )
             && imagesEl.ValueKind == JsonValueKind.Array)
         {
@@ -2882,6 +3327,13 @@ public sealed class KirmaBukinistkaOfferService
                     continue;
                 }
 
+                long imageId = 0;
+                if (image.TryGetProperty( "id", out JsonElement idEl )
+                    && idEl.ValueKind == JsonValueKind.Number)
+                {
+                    imageId = idEl.GetInt64();
+                }
+
                 int position = 0;
                 if (image.TryGetProperty( "position", out JsonElement posEl )
                     && posEl.ValueKind == JsonValueKind.Number
@@ -2890,7 +3342,20 @@ public sealed class KirmaBukinistkaOfferService
                     position = parsedPos;
                 }
 
-                images.Add( (position, src) );
+                HashSet<long> variantIds = new();
+                if (image.TryGetProperty( "variant_ids", out JsonElement variantIdsEl )
+                    && variantIdsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement vidEl in variantIdsEl.EnumerateArray())
+                    {
+                        if (vidEl.ValueKind == JsonValueKind.Number)
+                        {
+                            variantIds.Add( vidEl.GetInt64() );
+                        }
+                    }
+                }
+
+                images.Add( (imageId, position, src, variantIds) );
             }
         }
 
@@ -2901,12 +3366,73 @@ public sealed class KirmaBukinistkaOfferService
             string? src = ReadJsonString( singleImage, "src" );
             if (!string.IsNullOrWhiteSpace( src ))
             {
-                images.Add( (1, src) );
+                long imageId = 0;
+                if (singleImage.TryGetProperty( "id", out JsonElement idEl )
+                    && idEl.ValueKind == JsonValueKind.Number)
+                {
+                    imageId = idEl.GetInt64();
+                }
+
+                images.Add( (imageId, 1, src, new HashSet<long>()) );
             }
         }
 
-        return images
-            .OrderBy( x => x.Position )
+        if (images.Count == 0)
+        {
+            return new List<string>();
+        }
+
+        long? featuredImageId = null;
+        long? variantNumericId = null;
+        if (selectedVariant is JsonElement variantEl)
+        {
+            if (variantEl.TryGetProperty( "image_id", out JsonElement imageIdEl ))
+            {
+                if (imageIdEl.ValueKind == JsonValueKind.Number)
+                {
+                    featuredImageId = imageIdEl.GetInt64();
+                }
+                else if (imageIdEl.ValueKind == JsonValueKind.String
+                    && long.TryParse( imageIdEl.GetString(), out long parsedImageId )
+                    && parsedImageId > 0)
+                {
+                    featuredImageId = parsedImageId;
+                }
+            }
+
+            if (variantEl.TryGetProperty( "id", out JsonElement vidEl )
+                && vidEl.ValueKind == JsonValueKind.Number)
+            {
+                variantNumericId = vidEl.GetInt64();
+            }
+        }
+
+        if (variantNumericId is null)
+        {
+            variantNumericId = ShopifyIds.TryParseNumericVariantId( wantedVariantId ?? string.Empty );
+        }
+
+        List<(long Id, int Position, string Url, HashSet<long> VariantIds)> scoped = images;
+        if (featuredImageId is not null || variantNumericId is not null)
+        {
+            List<(long Id, int Position, string Url, HashSet<long> VariantIds)> matched = images
+                .Where( img =>
+                    (featuredImageId is long f && img.Id == f)
+                    || (variantNumericId is long v && img.VariantIds.Contains( v )) )
+                .ToList();
+            if (matched.Count > 0)
+            {
+                scoped = matched;
+                variantScoped = true;
+            }
+        }
+
+        return scoped
+            .OrderBy( x =>
+                featuredImageId is long f && x.Id == f
+                    ? 0
+                    : 1 )
+            .ThenBy( x => x.Position )
             .ThenBy( x => x.Url, StringComparer.OrdinalIgnoreCase )
             .Select( x => x.Url )
             .Distinct( StringComparer.OrdinalIgnoreCase )
@@ -2975,6 +3501,19 @@ public sealed class KirmaBukinistkaOfferService
     {
         string trimmed = (body ?? string.Empty).Trim();
         return trimmed.Length <= 300 ? trimmed : trimmed[..300] + "…";
+    }
+
+    private async Task<string> ResolveDefaultShopifyVariantIdAsync(
+        ShopifySession session,
+        string productId )
+    {
+        string resolved = await _shopifyInventory.TryResolveDefaultVariantIdAsync(
+            session.Shop,
+            session.AccessToken,
+            productId );
+        return string.IsNullOrWhiteSpace( resolved )
+            ? string.Empty
+            : ShopifyIds.NormalizeVariantId( resolved );
     }
 
     private async Task<string?> TryBuildStorefrontUrlAsync( ShopifySession session, string productId )

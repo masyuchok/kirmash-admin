@@ -181,5 +181,27 @@ namespace backend.Controllers
                 return StatusCode( 500, new { error = "Памылка сінхранізацыі з Shopify", details = ex.Message } );
             }
         }
+
+        [HttpPatch( "{shopifyProductId}/vat-rate" )]
+        public async Task<IActionResult> UpdateVatRate(
+            string shopifyProductId,
+            [FromBody] ProductVatRateUpdateRequest request )
+        {
+            try
+            {
+                decimal vatRatePercent = await _service.UpdateProductVatRateAsync(
+                    shopifyProductId,
+                    request.VatRatePercent );
+                return Ok( new { vatRatePercent } );
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest( new { error = ex.Message } );
+            }
+            catch (Exception ex)
+            {
+                return StatusCode( 500, new { error = "Памылка захавання стаўкі VAT", details = ex.Message } );
+            }
+        }
     }
 }

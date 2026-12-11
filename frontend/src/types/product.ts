@@ -15,6 +15,8 @@ export type ProductVariant = {
   variantId: string;
   variantName: string;
   quantityInStock: number;
+  /** Variant-specific image when Shopify has one; otherwise empty. */
+  imageUrl?: string | null;
 };
 
 export type ProductOverpaidLine = {
@@ -43,4 +45,5 @@ export type ProductWithSuppliers = {
   variants: ProductVariant[];
   supplierPrices: ProductSupplierPrice[];
   overpaidLines: ProductOverpaidLine[];
+  vatRatePercent: number;
 };

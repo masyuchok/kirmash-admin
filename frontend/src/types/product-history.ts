@@ -40,6 +40,16 @@ export type ProductHistoryBukinistkaOfferEvent = {
   isAssignment: boolean;
 };
 
+export type ProductHistoryConsignmentEvent = {
+  dateUtc: string;
+  transferId: number;
+  sellerName: string;
+  shopifyVariantId: string;
+  variantTitle: string;
+  quantity: number;
+  decreaseStock: boolean;
+};
+
 export type ProductHistory = {
   shopifyProductId: string;
   productName: string;
@@ -47,6 +57,7 @@ export type ProductHistory = {
   sales: ProductHistorySaleEvent[];
   payments: ProductHistoryPaymentEvent[];
   bukinistkaOffers: ProductHistoryBukinistkaOfferEvent[];
+  consignmentTransfers: ProductHistoryConsignmentEvent[];
 };
 
 export type ProductHistoryQuery = {

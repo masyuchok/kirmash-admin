@@ -275,6 +275,14 @@ public class ShopifyProductCatalogService
                     ? parsedVariantQty
                     : 0;
                 decimal? variantPrice = TryParseVariantPrice( variantNode );
+                string variantImageUrl = string.Empty;
+                if (variantNode.TryGetProperty( "image", out JsonElement variantImageEl )
+                    && variantImageEl.ValueKind == JsonValueKind.Object
+                    && variantImageEl.TryGetProperty( "url", out JsonElement variantImageUrlEl )
+                    && variantImageUrlEl.ValueKind == JsonValueKind.String)
+                {
+                    variantImageUrl = (variantImageUrlEl.GetString() ?? string.Empty).Trim();
+                }
 
                 if ((string.IsNullOrWhiteSpace( variantName ) || variantName == "Default Title") &&
                     variantNode.TryGetProperty( "selectedOptions", out JsonElement selectedOptionsEl ) &&
@@ -328,7 +336,8 @@ public class ShopifyProductCatalogService
                     VariantName = variantName,
                     Barcode = variantBarcode,
                     QuantityInStock = variantQuantity,
-                    SalePrice = variantPrice ?? 0m
+                    SalePrice = variantPrice ?? 0m,
+                    ImageUrl = variantImageUrl,
                 } );
             }
 
@@ -346,7 +355,8 @@ public class ShopifyProductCatalogService
                     VariantName = "Default Title",
                     Barcode = defaultVariantBarcode ?? string.Empty,
                     QuantityInStock = defaultVariantQuantity,
-                    SalePrice = defaultVariantPrice ?? 0m
+                    SalePrice = defaultVariantPrice ?? 0m,
+                    ImageUrl = string.Empty,
                 } );
             }
             else if (!hasSalePrice && defaultVariantPrice is decimal fallbackPrice)

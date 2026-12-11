@@ -78,11 +78,17 @@ export default function AcceptBukinistkaOfferModal({
 }: AcceptBukinistkaOfferModalProps) {
   const [mounted, setMounted] = useState(false);
   const [mode, setMode] = useState<AcceptMode>('link');
+  const [initialProducts, setInitialProducts] = useState<BukinistkaProduct[]>(
+    []
+  );
   const [products, setProducts] = useState<BukinistkaProduct[]>([]);
   const [productsLoading, setProductsLoading] = useState(false);
+  const [searchLoading, setSearchLoading] = useState(false);
   const [productsError, setProductsError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedProduct, setSelectedProduct] =
+    useState<BukinistkaProduct | null>(null);
   const [listPriceInput, setListPriceInput] = useState('');
   const [costChoice, setCostChoice] = useState<CostChoice>(null);
   const [createPreview, setCreatePreview] =
@@ -108,9 +114,11 @@ export default function AcceptBukinistkaOfferModal({
     setMode('link');
     setSearchQuery('');
     setSelectedId(null);
+    setSelectedProduct(null);
     setListPriceInput('');
     setCostChoice(null);
     setProductsError(null);
+    setSearchLoading(false);
     setCreatePreview(null);
     setCreatePreviewError(null);
     setCreateSalePriceInput('');
@@ -124,7 +132,10 @@ export default function AcceptBukinistkaOfferModal({
     setProductsLoading(true);
     fetchBukinistkaProducts()
       .then((result) => {
-        if (!cancelled) setProducts(result.products);
+        if (!cancelled) {
+          setInitialProducts(result.products);
+          setProducts(result.products);
+        }
       })
       .catch((err: unknown) => {
         if (!cancelled) {
@@ -143,6 +154,45 @@ export default function AcceptBukinistkaOfferModal({
       cancelled = true;
     };
   }, [open, offer]);
+
+  // Odoo catalog is capped at 5000 (name asc). Books near «Я» fall outside —
+  // same server search as the products page when the query is ≥ 2 chars.
+  useEffect(() => {
+    if (!open || !offer) return;
+    const search = searchQuery.trim();
+    if (search.length < 2) {
+      setProducts(initialProducts);
+      setSearchLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setSearchLoading(true);
+      setProductsError(null);
+      fetchBukinistkaProducts({ search })
+        .then((result) => {
+          if (!cancelled) setProducts(result.products);
+        })
+        .catch((err: unknown) => {
+          if (!cancelled) {
+            setProductsError(
+              err instanceof Error
+                ? err.message
+                : 'Не ўдалося загрузіць прадукты Odoo.'
+            );
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setSearchLoading(false);
+        });
+    }, 300);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, offer, searchQuery, initialProducts]);
 
   useEffect(() => {
     if (!open || !offer || mode !== 'create') return;
@@ -186,10 +236,12 @@ export default function AcceptBukinistkaOfferModal({
     };
   }, [open, offer, mode]);
 
-  const selected = useMemo(
-    () => products.find((p) => p.id === selectedId) ?? null,
-    [products, selectedId]
-  );
+  const selected = useMemo(() => {
+    if (selectedProduct && selectedProduct.id === selectedId) {
+      return selectedProduct;
+    }
+    return products.find((p) => p.id === selectedId) ?? selectedProduct;
+  }, [products, selectedId, selectedProduct]);
 
   useEffect(() => {
     if (!selected) {
@@ -205,7 +257,9 @@ export default function AcceptBukinistkaOfferModal({
 
   const filtered = useMemo(() => {
     const search = searchQuery.trim().toLowerCase();
+    const serverSearch = search.length >= 2;
     if (!search) return products.slice(0, 80);
+    if (serverSearch) return products.slice(0, 80);
     return products
       .filter((row) => {
         const haystack = [
@@ -420,9 +474,9 @@ export default function AcceptBukinistkaOfferModal({
                 />
               </div>
 
-              {productsLoading ? (
+              {productsLoading || searchLoading ? (
                 <p className="py-8 text-center text-sm text-gray-500">
-                  Загрузка прадуктаў Odoo…
+                  {searchLoading ? 'Пошук у Odoo…' : 'Загрузка прадуктаў Odoo…'}
                 </p>
               ) : productsError ? (
                 <div className="space-y-2 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -433,7 +487,10 @@ export default function AcceptBukinistkaOfferModal({
                       setProductsError(null);
                       setProductsLoading(true);
                       fetchBukinistkaProducts()
-                        .then((result) => setProducts(result.products))
+                        .then((result) => {
+                          setInitialProducts(result.products);
+                          setProducts(result.products);
+                        })
                         .catch((err: unknown) => {
                           setProductsError(
                             err instanceof Error
@@ -451,6 +508,9 @@ export default function AcceptBukinistkaOfferModal({
               ) : filtered.length === 0 ? (
                 <p className="py-8 text-center text-sm text-gray-500">
                   Нічога не знойдзена.
+                  {searchQuery.trim().length < 2
+                    ? ' Увядзіце мінімум 2 сімвалы для поўнага пошуку.'
+                    : ''}
                 </p>
               ) : (
                 <ul className="max-h-56 divide-y divide-gray-100 overflow-y-auto rounded-lg border border-gray-200">
@@ -460,7 +520,10 @@ export default function AcceptBukinistkaOfferModal({
                       <li key={row.id}>
                         <button
                           type="button"
-                          onClick={() => setSelectedId(row.id)}
+                          onClick={() => {
+                            setSelectedId(row.id);
+                            setSelectedProduct(row);
+                          }}
                           className={`flex w-full flex-col gap-0.5 px-3 py-2.5 text-left transition ${
                             active ? 'bg-amber-50' : 'bg-white hover:bg-gray-50'
                           }`}

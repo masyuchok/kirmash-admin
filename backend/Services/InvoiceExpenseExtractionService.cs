@@ -31,6 +31,7 @@ public sealed class InvoiceExpenseExtractionService
         string fileName,
         string contentType,
         int? preferredSupplierId = null,
+        bool matchFullCatalog = false,
         CancellationToken cancellationToken = default )
     {
         if (!IsPdf( fileName, contentType, fileBytes ))
@@ -52,9 +53,11 @@ public sealed class InvoiceExpenseExtractionService
 
         // 2) Deterministic line items from full PDF text (supports 100+ rows).
         IReadOnlyList<VatReportExpenseInvoiceExtractProduct> parsedLines = _lineParser.Parse( text );
+        bool usedDeterministicParse = false;
         if (parsedLines.Count > 0)
         {
             result.Products = parsedLines.ToList();
+            usedDeterministicParse = true;
             AppendWarning( result, $"З PDF прачытана радкоў тавараў: {parsedLines.Count}." );
         }
         else
@@ -102,24 +105,38 @@ public sealed class InvoiceExpenseExtractionService
             return result;
         }
 
-        // Match products only against the selected/recognized supplier catalog.
-        if (matchedSupplier is null)
+        // Expense flow: match only against the selected/recognized supplier catalog.
+        // Report-row flow (matchFullCatalog): match against the full supply catalog.
+        List<SupplyCatalogProductItem> supplyCatalog;
+        if (matchFullCatalog)
+        {
+            supplyCatalog = await _supplies.GetCatalogProductsAsync( null );
+            if (supplyCatalog.Count == 0)
+            {
+                AppendWarning(
+                    result,
+                    "У каталозе паставак няма тавараў — супаставіць няма з чым." );
+                return result;
+            }
+        }
+        else if (matchedSupplier is null)
         {
             AppendWarning(
                 result,
                 "Пастаўшчык не выбраны — тавары не супастаўляліся. Выберыце пастаўшчыка і націсніце «Распазнаць» яшчэ раз." );
             return result;
         }
-
-        List<SupplyCatalogProductItem> supplyCatalog =
-            await _supplies.GetCatalogProductsAsync( matchedSupplier.Id );
-
-        if (supplyCatalog.Count == 0)
+        else
         {
-            AppendWarning(
-                result,
-                $"У пастаўшчыка «{matchedSupplier.Name}» няма тавараў у пастаўках — супаставіць няма з чым." );
-            return result;
+            supplyCatalog = await _supplies.GetCatalogProductsAsync( matchedSupplier.Id );
+
+            if (supplyCatalog.Count == 0)
+            {
+                AppendWarning(
+                    result,
+                    $"У пастаўшчыка «{matchedSupplier.Name}» няма тавараў у пастаўках — супаставіць няма з чым." );
+                return result;
+            }
         }
 
         List<InvoiceCatalogMatchCandidate> candidates = supplyCatalog
@@ -142,6 +159,25 @@ public sealed class InvoiceExpenseExtractionService
             .ToList();
 
         await _groq.MatchProductsToCatalogAsync( result, candidates, cancellationToken );
+
+        // If deterministic parse picked address/total noise and nothing matched, retry via AI lines.
+        int matchedCount = result.Products.Count( p => !string.IsNullOrWhiteSpace( p.ShopifyProductId ) );
+        if (usedDeterministicParse && matchedCount == 0)
+        {
+            AppendWarning(
+                result,
+                "Аўтаматычныя радкі не супалі з каталогам — спрабуем AI-чытанне радкоў." );
+            result.Products = [];
+            await _groq.ExtractProductsFromTextChunksAsync( result, text, cancellationToken );
+            if (result.Products.Count > 0)
+            {
+                AppendWarning(
+                    result,
+                    $"Радкі з PDF праз AI (пачкамі): {result.Products.Count}." );
+                await _groq.MatchProductsToCatalogAsync( result, candidates, cancellationToken );
+            }
+        }
+
         return result;
     }
 

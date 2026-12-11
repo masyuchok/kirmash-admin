@@ -60,6 +60,26 @@ public sealed class BukinistkaPosSyncHostedService : BackgroundService
                         result.UnitsSynced );
                 }
 
+                BukinistkaOdooOutShopifySyncService outSync =
+                    scope.ServiceProvider.GetRequiredService<BukinistkaOdooOutShopifySyncService>();
+                Models.KirmaBukinistkaPosSyncResultDto outResult =
+                    await outSync.SyncAsync( stoppingToken );
+
+                if (outResult.Skipped)
+                {
+                    _logger.LogDebug(
+                        "Bukinistka Odoo WH/OUT→Shopify sync skipped: {Reason}",
+                        outResult.SkipReason );
+                }
+                else
+                {
+                    _logger.LogInformation(
+                        "Bukinistka Odoo WH/OUT→Shopify sync done: pickings={Pickings}, lines={Lines}, units={Units}",
+                        outResult.OrdersScanned,
+                        outResult.LinesProcessed,
+                        outResult.UnitsSynced );
+                }
+
                 BukinistkaShopifyOdooDeliverySyncService deliverySync =
                     scope.ServiceProvider.GetRequiredService<BukinistkaShopifyOdooDeliverySyncService>();
                 Models.KirmaBukinistkaShopifyDeliverySyncResultDto deliveryResult =

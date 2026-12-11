@@ -17,6 +17,8 @@ namespace backend.Models
         public string InvoiceFileName { get; set; } = string.Empty;
         public string InvoiceContentType { get; set; } = string.Empty;
         public byte[]? InvoiceData { get; set; }
+        /// <summary>Optional note for manual Poland rows (esp. without product lines).</summary>
+        public string? Comment { get; set; }
         public List<VatReportRowItem> Items { get; set; } = new();
     }
 }

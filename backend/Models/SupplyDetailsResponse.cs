@@ -6,6 +6,7 @@ namespace backend.Models
         public int SupplierId { get; set; }
         public string SupplierName { get; set; } = string.Empty;
         public DateOnly Date { get; set; }
+        public string Note { get; set; } = string.Empty;
         public List<SupplyDetailsProductItem> Products { get; set; } = new();
     }
 

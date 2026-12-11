@@ -9,7 +9,7 @@ namespace backend.Services;
 public static class BookBibliographicFields
 {
     private static readonly Regex FormatSize = new(
-        @"\b(\d{2,3})\s*[x×хXХ]\s*(\d{2,3})\s*(?:mm|мм|cm|см)?\b",
+        @"\b(\d{2,3})\s*[x×хXХ]\s*(\d{2,3})(?:\s*(mm|мм|cm|см))?\b",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant );
 
     private static readonly Regex FormatLetter = new(
@@ -47,7 +47,7 @@ public static class BookBibliographicFields
         Match size = FormatSize.Match( t );
         if (size.Success)
         {
-            return $"{size.Groups[1].Value}×{size.Groups[2].Value}";
+            return FormatSizeValue( size );
         }
 
         Match letter = FormatLetter.Match( t );
@@ -57,13 +57,29 @@ public static class BookBibliographicFields
         }
 
         // Attribute cell that is only a size-like token.
-        if (t.Length <= 24 && FormatSize.IsMatch( t ))
+        if (t.Length <= 32 && FormatSize.IsMatch( t ))
         {
-            Match m = FormatSize.Match( t );
-            return $"{m.Groups[1].Value}×{m.Groups[2].Value}";
+            return FormatSizeValue( FormatSize.Match( t ) );
         }
 
         return null;
+    }
+
+    private static string FormatSizeValue( Match size )
+    {
+        string dims = $"{size.Groups[1].Value}×{size.Groups[2].Value}";
+        if (!size.Groups[3].Success)
+        {
+            return dims;
+        }
+
+        string unit = size.Groups[3].Value.Trim().ToLowerInvariant() switch
+        {
+            "mm" or "мм" => "мм",
+            "cm" or "см" => "см",
+            _ => size.Groups[3].Value.Trim(),
+        };
+        return $"{dims} {unit}";
     }
 
     /// <summary>
@@ -162,8 +178,11 @@ public static class BookBibliographicFields
 
         foreach (string token in tokens)
         {
-            if (Regex.IsMatch( token, @"^[A-Za-zА-Яа-яЁёІіЎў'\-]+\.?$" )
-                || Regex.IsMatch( token, @"^[A-Za-zА-Яа-яЁёІіЎў]\.$" ))
+            // Include typographic apostrophes (Салабэр’я) and Bel/Ukr letters.
+            if (Regex.IsMatch(
+                    token,
+                    @"^[A-Za-zА-Яа-яЁёІіЇїЄєЎўҐґ''’‘ʻʼ\-]+\.?$" )
+                || Regex.IsMatch( token, @"^[A-Za-zА-Яа-яЁёІіЇїЄєЎўҐґ]\.$" ))
             {
                 continue;
             }
@@ -208,7 +227,11 @@ public static class BookBibliographicFields
             Add( "польская" );
         }
 
-        if (Regex.IsMatch( t, @"руск|русск|russian|rosyjski|\bru\b" ))
+        // Negative lookbehind: "руск" inside "беларуская" must not count as Russian.
+        if (Regex.IsMatch(
+                t,
+                @"(?<![а-яёіў])(?:руск|русск)|russian|rosyjski|\bru\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant ))
         {
             Add( "руская" );
         }
@@ -228,9 +251,21 @@ public static class BookBibliographicFields
             Add( "літоўская" );
         }
 
-        if (labels.Count > 0)
+        if (labels.Count == 1)
+        {
+            return labels[0];
+        }
+
+        // Multi-label only when the source explicitly lists several languages.
+        if (labels.Count > 1
+            && Regex.IsMatch( collapsed, @"[,;/|+]|\sі\s|\sи\s|\sand\s|/", RegexOptions.IgnoreCase ))
         {
             return string.Join( ", ", labels );
+        }
+
+        if (labels.Count > 1)
+        {
+            return labels[0];
         }
 
         if (t.Length is >= 2 and <= 40
@@ -309,7 +344,10 @@ public static class BookBibliographicFields
             return "польская";
         }
 
-        if (Regex.IsMatch( t, @"руск|русск|russian|rosyjski|\bru\b" ))
+        if (Regex.IsMatch(
+                t,
+                @"(?<![а-яёіў])(?:руск|русск)|russian|rosyjski|\bru\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant ))
         {
             return "руская";
         }
@@ -512,7 +550,7 @@ public static class BookBibliographicFields
         }
 
         t = t.Trim().Trim( ',', ';', '.', ':' );
-        if (t.Length is < 2 or > 80)
+        if (t.Length is < 2 or > 48)
         {
             return null;
         }
@@ -522,7 +560,36 @@ public static class BookBibliographicFields
             return null;
         }
 
+        // Never accept the start of a book blurb as a city ("У дэбютную кнігу…").
+        if (LooksLikeBlurbNotPlace( t ))
+        {
+            return null;
+        }
+
         return t;
+    }
+
+    private static bool LooksLikeBlurbNotPlace( string t )
+    {
+        string[] words = t.Split( ' ', StringSplitOptions.RemoveEmptyEntries );
+        // Real places are almost always 1–3 tokens (Мінск, New York, Беласток).
+        if (words.Length > 3)
+        {
+            return true;
+        }
+
+        if (Regex.IsMatch(
+                t,
+                @"^(?:у|ў|in|into|the|this|unread|category|media|апісанне)\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant ))
+        {
+            return true;
+        }
+
+        return Regex.IsMatch(
+            t,
+            @"\b(?:кнігу|кнізе|кніга|кнігі|кніж|book|novel|верш|аповесц|паэтычн|дэбютн|сабраныя|зборнік)\w*\b",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant );
     }
 
     /// <summary>
@@ -549,7 +616,13 @@ public static class BookBibliographicFields
             }
         }
 
-        // Short dedicated cell / already-normalized value.
+        // Only a short dedicated cell — never treat a multi-sentence blurb as a city.
+        string collapsed = Collapse( raw );
+        if (collapsed.Length > 48 || collapsed.Contains( '\n' ) || collapsed.Contains( '.' ))
+        {
+            return null;
+        }
+
         return NormalizePlace( raw );
     }
 
@@ -581,6 +654,10 @@ public static class BookBibliographicFields
         return v;
     }
 
+    /// <summary>
+    /// Shopify metafield <c>translator</c>: usually a person name (Пераклад: Зайцава Наталля).
+    /// Also accepts legacy "пераклад з англійскай" → "з англійская".
+    /// </summary>
     public static string? NormalizeTranslation( string? raw )
     {
         if (string.IsNullOrWhiteSpace( raw ))
@@ -589,23 +666,71 @@ public static class BookBibliographicFields
         }
 
         string t = Collapse( raw );
-        Match m = TranslationPhrase.Match( t );
-        if (m.Success)
+
+        // "пераклад з польскай" / "translated from English" → language note.
+        Match fromLang = TranslationPhrase.Match( t );
+        if (fromLang.Success)
         {
-            string lang = m.Groups[1].Value.Trim().Trim( ',', ';', '.', ':' );
-            if (lang.Length is >= 2 and <= 40)
+            string lang = fromLang.Groups[1].Value.Trim().Trim( ',', ';', '.', ':' );
+            // If the capture looks like a person ("Наталля Зайцава"), keep as translator name.
+            if (LooksLikePersonName( lang ))
+            {
+                return lang;
+            }
+
+            if (lang.Length is >= 2 and <= 40
+                && !LooksLikePersonName( lang )
+                && (NormalizeLanguage( lang ) is not null
+                    || Regex.IsMatch(
+                        lang,
+                        @"^(?:беларус|польск|руск|русск|англел|украін|літоў|english|polish|russian|belarus)",
+                        RegexOptions.IgnoreCase )))
             {
                 string? normalizedLang = NormalizeLanguage( lang ) ?? lang;
                 return $"з {normalizedLang}";
             }
         }
 
-        if (LooksLikeTranslationContext( t ) && t.Length <= 80)
+        t = Regex.Replace(
+            t,
+            @"^(?:пераклад(?:чык)?|перевод(?:чик)?|translator|tłumacz(?:enie)?|тлумач)\s*:?\s*",
+            "",
+            RegexOptions.IgnoreCase );
+        t = t.Trim().Trim( ',', ';', '.', ':', '|' );
+
+        if (LooksLikePersonName( t ))
+        {
+            return t;
+        }
+
+        if (LooksLikeTranslationContext( Collapse( raw ) ) && t.Length is >= 2 and <= 80)
         {
             return t;
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Extract translator from free text when explicitly labeled (Пераклад: …).
+    /// </summary>
+    public static string? ExtractTranslatorFromText( string? raw )
+    {
+        if (string.IsNullOrWhiteSpace( raw ))
+        {
+            return null;
+        }
+
+        Match m = Regex.Match(
+            raw,
+            @"(?:пераклад(?:чык)?|перевод(?:чик)?|translator|tłumacz|тлумач)\s*:?\s*([^\n|;]{2,60})",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant );
+        if (!m.Success)
+        {
+            return null;
+        }
+
+        return NormalizeTranslation( m.Groups[0].Value );
     }
 
     public static int? NormalizeYear( string? raw )
@@ -674,7 +799,9 @@ public static class BookBibliographicFields
             "illustrat",
             "ilustrat",
             "ілюстрат",
+            "ілюстрац",
             "иллюстрат",
+            "иллюстрац",
             "мастак",
             "художник" );
 
@@ -713,10 +840,12 @@ public static class BookBibliographicFields
             "transl",
             "пераклад",
             "перевод",
+            "переводчик",
             "przekład",
             "przeklad",
             "tłumacz",
-            "tlumacz" );
+            "tlumacz",
+            "тлумач" );
 
     public static bool IsYearAttributeLabel( string taxonomy, string attrName ) =>
         MatchesAny( taxonomy, attrName, "year", "год", "rok", "выдан", "издан", "wydan" );

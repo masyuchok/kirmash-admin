@@ -156,6 +156,7 @@ function mapProductWithSuppliersRow(row: unknown): ProductWithSuppliers {
           variantId: readString(v.variantId ?? v.VariantId),
           variantName: readString(v.variantName ?? v.VariantName),
           quantityInStock: readInt(v.quantityInStock ?? v.QuantityInStock),
+          imageUrl: readString(v.imageUrl ?? v.ImageUrl) || null,
         };
       })
     : [];
@@ -181,6 +182,9 @@ function mapProductWithSuppliersRow(row: unknown): ProductWithSuppliers {
       })
     : [];
 
+  const vatRateRaw = readNumber(r.vatRatePercent ?? r.VatRatePercent);
+  const vatRatePercent = vatRateRaw === 5 ? 5 : 23;
+
   return {
     shopifyProductId: readString(r.shopifyProductId ?? r.ShopifyProductId),
     productName: readString(r.productName ?? r.ProductName) || '—',
@@ -204,7 +208,30 @@ function mapProductWithSuppliersRow(row: unknown): ProductWithSuppliers {
     variants,
     supplierPrices,
     overpaidLines,
+    vatRatePercent,
   };
+}
+
+export async function updateProductVatRate(payload: {
+  shopifyProductId: string;
+  vatRatePercent: 5 | 23;
+}): Promise<number> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/Products/${encodeURIComponent(payload.shopifyProductId)}/vat-rate`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: apiCredentials,
+      body: JSON.stringify({ vatRatePercent: payload.vatRatePercent }),
+    }
+  );
+  if (!res.ok) {
+    const msg = await readErrorMessage(res, 'Не ўдалося захаваць стаўку VAT');
+    throw new Error(msg);
+  }
+  const data = (await res.json()) as Record<string, unknown>;
+  const rate = readNumber(data.vatRatePercent ?? data.VatRatePercent);
+  return rate === 5 ? 5 : 23;
 }
 
 function readNullableInt(v: unknown): number | null {
@@ -250,6 +277,8 @@ export async function fetchProductHistory(
   const salesRaw = data.sales ?? data.Sales;
   const paymentsRaw = data.payments ?? data.Payments;
   const bukinistkaOffersRaw = data.bukinistkaOffers ?? data.BukinistkaOffers;
+  const consignmentTransfersRaw =
+    data.consignmentTransfers ?? data.ConsignmentTransfers;
 
   const supplies = Array.isArray(suppliesRaw)
     ? suppliesRaw.map((item) => {
@@ -321,6 +350,23 @@ export async function fetchProductHistory(
       })
     : [];
 
+  const consignmentTransfers = Array.isArray(consignmentTransfersRaw)
+    ? consignmentTransfersRaw.map((item) => {
+        const c = item as Record<string, unknown>;
+        return {
+          dateUtc: readString(c.dateUtc ?? c.DateUtc),
+          transferId: readInt(c.transferId ?? c.TransferId),
+          sellerName: readString(c.sellerName ?? c.SellerName),
+          shopifyVariantId: readString(
+            c.shopifyVariantId ?? c.ShopifyVariantId
+          ),
+          variantTitle: readString(c.variantTitle ?? c.VariantTitle),
+          quantity: readInt(c.quantity ?? c.Quantity),
+          decreaseStock: Boolean(c.decreaseStock ?? c.DecreaseStock ?? false),
+        };
+      })
+    : [];
+
   return {
     shopifyProductId: readString(
       data.shopifyProductId ?? data.ShopifyProductId
@@ -330,6 +376,7 @@ export async function fetchProductHistory(
     sales,
     payments,
     bukinistkaOffers,
+    consignmentTransfers,
   };
 }
 

@@ -12,6 +12,8 @@ public sealed class BukinistkaPosShopifySyncService
     private readonly OdooPosSalesReader _posReader;
     private readonly ShopifyInventoryService _inventory;
     private readonly KirmaBukinistkaOfferService _offers;
+    private readonly OdooProductService _odooProducts;
+    private readonly ShopifyVariantLookupService _shopifyVariants;
     private readonly IConfiguration _config;
     private readonly ILogger<BukinistkaPosShopifySyncService> _logger;
 
@@ -20,6 +22,8 @@ public sealed class BukinistkaPosShopifySyncService
         OdooPosSalesReader posReader,
         ShopifyInventoryService inventory,
         KirmaBukinistkaOfferService offers,
+        OdooProductService odooProducts,
+        ShopifyVariantLookupService shopifyVariants,
         IConfiguration config,
         ILogger<BukinistkaPosShopifySyncService> logger )
     {
@@ -27,6 +31,8 @@ public sealed class BukinistkaPosShopifySyncService
         _posReader = posReader;
         _inventory = inventory;
         _offers = offers;
+        _odooProducts = odooProducts;
+        _shopifyVariants = shopifyVariants;
         _config = config;
         _logger = logger;
     }
@@ -97,10 +103,18 @@ public sealed class BukinistkaPosShopifySyncService
         // sale appears once as pos.order.line and once as WH/POS stock.move
         // (different Odoo ids). Only cross-source pairs are matched so two real
         // same-day sales of qty 1 are not collapsed.
+        // Exclude WH/OUT wholesale rows: they also use negative stock.move line ids
+        // and must not pair with POS lines in cross-source dedup.
         List<(int ProductId, int Quantity, DateTime SoldAtUtc, int LineId)> recordedSales =
             await _db.KirmaBukinistkaPosSales
                 .AsNoTracking()
-                .Where( x => !x.IsReturn && !x.IsReversed && x.Quantity > 0 )
+                .Where( x =>
+                    !x.IsReturn
+                    && !x.IsReversed
+                    && x.Quantity > 0
+                    && (x.OdooPosOrderName == null
+                        || !x.OdooPosOrderName.StartsWith(
+                            BukinistkaOdooOutShopifySyncService.OutOrderNamePrefix )) )
                 .Select( x => new ValueTuple<int, int, DateTime, int>(
                     x.OdooProductId,
                     x.Quantity,
@@ -599,6 +613,38 @@ public sealed class BukinistkaPosShopifySyncService
                     ),
                     cancellationToken );
 
+        List<int> odooProductIds = rows
+            .Where( x => x.OdooProductId > 0 )
+            .Select( x => x.OdooProductId )
+            .Distinct()
+            .ToList();
+        Dictionary<int, string> barcodesByProductId = new();
+        if (odooProductIds.Count > 0)
+        {
+            try
+            {
+                barcodesByProductId =
+                    await _odooProducts.GetBarcodesByProductIdsWithSyncSessionAsync(
+                        odooProductIds,
+                        cancellationToken );
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning( ex, "POS sales ISBN enrich from Odoo failed; continuing without." );
+            }
+        }
+
+        IReadOnlyDictionary<string, string> productTypeById =
+            new Dictionary<string, string>( StringComparer.OrdinalIgnoreCase );
+        try
+        {
+            productTypeById = await _shopifyVariants.GetProductTypeByIdMapCachedAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning( ex, "POS sales product type enrich from Shopify failed; continuing without." );
+        }
+
         return rows.Select( x =>
         {
             decimal? gross = null;
@@ -608,6 +654,23 @@ public sealed class BukinistkaPosShopifySyncService
             {
                 gross = meta.Gross;
                 supplier = meta.Supplier;
+            }
+
+            string? isbn = null;
+            if (x.OdooProductId > 0
+                && barcodesByProductId.TryGetValue( x.OdooProductId, out string? barcode )
+                && !string.IsNullOrWhiteSpace( barcode ))
+            {
+                isbn = barcode;
+            }
+
+            string? productType = null;
+            string productId = ShopifyIds.NormalizeProductId( x.ShopifyProductId );
+            if (!string.IsNullOrWhiteSpace( productId )
+                && productTypeById.TryGetValue( productId, out string? type )
+                && !string.IsNullOrWhiteSpace( type ))
+            {
+                productType = type.Trim();
             }
 
             return new KirmaBukinistkaPosSaleDto
@@ -621,8 +684,10 @@ public sealed class BukinistkaPosShopifySyncService
                 ShopifyVariantId = x.ShopifyVariantId,
                 Quantity = x.Quantity,
                 ProductName = x.ProductName,
+                ProductType = productType,
                 GrossUnitCost = gross,
                 SupplierName = supplier,
+                Isbn = isbn,
                 IsOwnStock = false,
                 SoldAtUtc = x.SoldAtUtc,
                 CreatedAtUtc = x.CreatedAtUtc,

@@ -9,6 +9,7 @@ export type SupplyListItem = {
   productNumber: number;
   /** Sum of product quantities in this supply. */
   totalQuantity: number;
+  note: string;
 };
 
 export type SupplyDetailsProduct = {
@@ -28,5 +29,6 @@ export type SupplyDetails = {
   supplierId: number;
   supplierName: string;
   date: string;
+  note: string;
   products: SupplyDetailsProduct[];
 };

@@ -261,7 +261,8 @@ namespace backend.Controllers
                     request.GrossAmount,
                     request.VatAmount,
                     request.NetAmount,
-                    request.ShippingGrossAmount
+                    request.ShippingGrossAmount,
+                    request.OrderNumber
                 );
                 return Ok();
             }
@@ -309,7 +310,11 @@ namespace backend.Controllers
             }
             catch (Exception ex)
             {
-                return StatusCode( 500, new { error = "Памылка рэдагавання кніг у заказе", details = ex.Message } );
+                return StatusCode( 500, new
+                {
+                    error = "Памылка рэдагавання кніг у заказе",
+                    details = FormatExceptionDetails( ex )
+                } );
             }
         }
 
@@ -392,6 +397,7 @@ namespace backend.Controllers
                         file.FileName,
                         contentType,
                         request.SupplierId,
+                        request.MatchFullCatalog,
                         cancellationToken );
                 return Ok( result );
             }
@@ -621,6 +627,26 @@ namespace backend.Controllers
             {
                 return StatusCode( 500, new { error = "Памылка загрузкі фактуры", details = ex.Message } );
             }
+        }
+
+        private static string FormatExceptionDetails( Exception ex )
+        {
+            List<string> parts = new();
+            for (Exception? current = ex; current is not null; current = current.InnerException)
+            {
+                string message = (current.Message ?? string.Empty).Trim();
+                if (message.Length == 0)
+                {
+                    continue;
+                }
+
+                if (parts.Count == 0 || !string.Equals( parts[^1], message, StringComparison.Ordinal ))
+                {
+                    parts.Add( message );
+                }
+            }
+
+            return parts.Count > 0 ? string.Join( " → ", parts ) : "Невядомая памылка.";
         }
     }
 }

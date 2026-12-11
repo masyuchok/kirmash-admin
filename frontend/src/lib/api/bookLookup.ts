@@ -146,6 +146,11 @@ function mapBibliographicFields(raw: Record<string, unknown>): {
   };
 }
 
+function mapAbsoluteImageUrl(value: unknown): string | null {
+  const url = String(value ?? '').trim();
+  return url && /^https?:\/\//i.test(url) ? url : null;
+}
+
 function mapCandidate(raw: Record<string, unknown>): BookLookupCandidate {
   return {
     title: String(raw.title ?? raw.Title ?? ''),
@@ -153,12 +158,10 @@ function mapCandidate(raw: Record<string, unknown>): BookLookupCandidate {
     isbn: (raw.isbn ?? raw.Isbn ?? null) as string | null,
     publisher: (raw.publisher ?? raw.Publisher ?? null) as string | null,
     description: (raw.description ?? raw.Description ?? null) as string | null,
-    coverImageUrl: (raw.coverImageUrl ?? raw.CoverImageUrl ?? null) as
-      | string
-      | null,
+    coverImageUrl: mapAbsoluteImageUrl(raw.coverImageUrl ?? raw.CoverImageUrl),
     additionalImageUrls: mapStringList(
       raw.additionalImageUrls ?? raw.AdditionalImageUrls
-    ),
+    ).filter((u) => /^https?:\/\//i.test(u)),
     weightKg: mapOptionalNumber(raw.weightKg ?? raw.WeightKg),
     salePrice: mapOptionalNumber(raw.salePrice ?? raw.SalePrice),
     coverType: mapOptionalCoverType(raw.coverType ?? raw.CoverType),
@@ -171,7 +174,6 @@ function mapCandidate(raw: Record<string, unknown>): BookLookupCandidate {
 }
 
 export async function lookupBookFromUrl(input: {
-  sessionId?: string;
   url: string;
 }): Promise<BookLookupCandidate> {
   const res = await fetch(`${getApiBaseUrl()}/books/lookup/from-url`, {
@@ -179,7 +181,6 @@ export async function lookupBookFromUrl(input: {
     credentials: apiCredentials,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      sessionId: input.sessionId || null,
       url: input.url,
     }),
   });
@@ -190,6 +191,137 @@ export async function lookupBookFromUrl(input: {
   }
   const raw = (await res.json()) as Record<string, unknown>;
   return mapCandidate(raw);
+}
+
+/** Cover/gallery only — used when from-url returned text fields without photos (Shoper etc.). */
+export async function lookupPageImagesFromUrl(input: { url: string }): Promise<{
+  coverImageUrl: string | null;
+  additionalImageUrls: string[];
+  url: string;
+}> {
+  const res = await fetch(`${getApiBaseUrl()}/books/lookup/page-images`, {
+    method: 'POST',
+    credentials: apiCredentials,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: input.url }),
+  });
+  if (!res.ok) {
+    throw new Error(
+      await readErrorMessage(res, 'Не ўдалося прачытаць фота са старонкі')
+    );
+  }
+  const raw = (await res.json()) as Record<string, unknown>;
+  const cover = String(raw.coverImageUrl ?? raw.CoverImageUrl ?? '').trim();
+  return {
+    coverImageUrl: cover && /^https?:\/\//i.test(cover) ? cover : null,
+    additionalImageUrls: mapStringList(
+      raw.additionalImageUrls ?? raw.AdditionalImageUrls
+    ),
+    url: String(raw.url ?? raw.Url ?? input.url),
+  };
+}
+
+/** Cut shop CTAs / related blocks often appended after a real book blurb. */
+export function stripDescriptionChrome(value: string): string {
+  let t = value.trim().replace(/\s+/g, ' ');
+  const cut = t.search(
+    /\s*(?:Additional information|You May Also Like|Related products|Related\b|Tags:|ShareTweet|Add to cart|Category\b|Unread book|Купить\s+в\s+Минск|Купіць\s+ў\s+Мінск|интернет[- ]?магазин|інтэрнэт[- ]?магазін|Доставка\s+почт|Дастаўка\s+пошт|В\s+Минске\s+книгу\s+можно|У\s+Мінску\s+кнігу\s+можна)\b/i
+  );
+  if (cut >= 40) t = t.slice(0, cut).trim();
+  return t
+    .replace(
+      /\s*(?:Скрыть|Подробнее|Показать\s+полностью|Читать\s+(?:далее|дальше)|Read\s+more|Show\s+more)\s*$/i,
+      ''
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Shop chrome often scraped/seeded as "description" (loyalty, shipping notices). */
+export function looksLikeJunkDescription(value?: string | null): boolean {
+  const raw = (value ?? '').trim();
+  if (!raw) return true;
+  // Prefer the literary part: do not reject a long blurb just because shop CTAs were appended.
+  const t = stripDescriptionChrome(raw);
+  if (!t) return true;
+  if (t.length >= 60) {
+    // Still reject if the "blurb" is mostly loyalty/shipping after strip failed.
+    if (
+      /балы|бонусн|зніжк|знижк|loyalty|1\s*zł\s*=\s*1\s*pkt|самавываз|бясплатн\w*\s+дастаўк|бесплатн\w*\s+доставк/i.test(
+        t
+      ) &&
+      t.length < 180
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (
+    /балы|бонусн|зніжк|знижк|loyalty|1\s*zł\s*=\s*1\s*pkt|асабіст|самавываз|бясплатн\w*\s+дастаўк|бесплатн\w*\s+доставк|цана\s+дастаўк|цена\s+доставк|дастаўк\w*\s+распаўсюдж|доставк\w*\s+распространя|пасля\s+дадання\s+новых\s+кніг|после\s+добавления\s+новых\s+книг|цана\s+можа\s+памяняц|цена\s+может\s+изменит|на\s+выбраны\s+варыянт|купить\s+в\s+минск|интернет[- ]?магазин|інтэрнэт[- ]?магазін|доставка\s+почт/i.test(
+      t
+    )
+  ) {
+    return true;
+  }
+  // English shop condition / category breadcrumbs (not the book blurb).
+  if (
+    /unread\s+book|perfect\s+condition|like\s+new|very\s+good\s+condition|good\s+condition|media\s*(?:>|&gt;|›|»)\s*books|^\.?\s*category\b|\bcategory\b[\s\S]{0,80}\b(?:media|books)\b/i.test(
+      t
+    )
+  ) {
+    return true;
+  }
+  if (
+    t.length < 120 &&
+    /\b(?:condition|category)\b/i.test(t) &&
+    !/\b(?:кніз|аўтар|паэт|верш|аповесц|раман|novel|poem)/i.test(t)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Reject description snippets wrongly put into place-of-publication. */
+export function looksLikeBlurbPlace(value?: string | null): boolean {
+  const t = (value ?? '').trim();
+  if (!t) return true;
+  const words = t.split(/\s+/).filter(Boolean);
+  if (words.length > 3) return true;
+  if (/^(?:у|ў|in|into|the|this|unread|category|media|апісанне)\b/i.test(t)) {
+    return true;
+  }
+  return /\b(?:кнігу|кнізе|кніга|кнігі|кніж|book|novel|верш|аповесц|паэтычн|дэбютн|сабраныя|зборнік)/i.test(
+    t
+  );
+}
+
+function isDescriptionPrefixOf(shorter: string, longer: string): boolean {
+  if (shorter.length < 24 || longer.length < shorter.length + 24) return false;
+  const a = shorter
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[.…»"\s]+$/u, '');
+  const b = longer.replace(/\s+/g, ' ').trim();
+  return b.toLowerCase().startsWith(a.toLowerCase());
+}
+
+function preferDescription(
+  primary?: string | null,
+  secondary?: string | null
+): string | null {
+  const a = stripDescriptionChrome((primary ?? '').trim());
+  const b = stripDescriptionChrome((secondary ?? '').trim());
+  const aOk = Boolean(a) && !looksLikeJunkDescription(a);
+  const bOk = Boolean(b) && !looksLikeJunkDescription(b);
+  if (aOk && bOk) {
+    if (isDescriptionPrefixOf(a, b)) return b;
+    if (isDescriptionPrefixOf(b, a)) return a;
+    // Prefer fuller book blurb from the page over a short seed/og preview.
+    return b.length >= a.length + 40 ? b : a;
+  }
+  if (aOk) return a;
+  if (bOk) return b;
+  return null;
 }
 
 /** Prefer non-empty fields from the richer of browser vs backend lookups. */
@@ -209,9 +341,8 @@ export function mergeBookCandidates(
     a != null && Number(a) > 0 ? a : b != null && Number(b) > 0 ? b : null;
   const list = (a?: string[] | null, b?: string[] | null) => {
     const left = (a ?? []).map((u) => u.trim()).filter(Boolean);
-    return left.length > 0
-      ? left
-      : (b ?? []).map((u) => u.trim()).filter(Boolean);
+    const right = (b ?? []).map((u) => u.trim()).filter(Boolean);
+    return right.length > left.length ? right : left.length > 0 ? left : right;
   };
 
   return {
@@ -220,7 +351,7 @@ export function mergeBookCandidates(
     author: text(primary.author, secondary.author),
     isbn: text(primary.isbn, secondary.isbn),
     publisher: text(primary.publisher, secondary.publisher),
-    description: text(primary.description, secondary.description),
+    description: preferDescription(primary.description, secondary.description),
     coverImageUrl: text(primary.coverImageUrl, secondary.coverImageUrl),
     additionalImageUrls: list(
       primary.additionalImageUrls,
@@ -438,7 +569,6 @@ export async function suggestBookGenres(input: {
 }
 
 export async function styleBookCover(input: {
-  sessionId?: string;
   coverImageUrl?: string;
   coverImageBase64?: string;
   coverTempMediaId?: string;
@@ -452,7 +582,6 @@ export async function styleBookCover(input: {
     credentials: apiCredentials,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      sessionId: input.sessionId || null,
       coverImageUrl: input.coverImageUrl || null,
       coverImageBase64: input.coverImageBase64 || null,
       coverTempMediaId: input.coverTempMediaId || null,

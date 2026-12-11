@@ -133,6 +133,7 @@ public class ProductService
         public required Dictionary<string, string> LastSyncedSupplierByProductId { get; init; }
         public required Dictionary<string, List<ProductUnsyncedSupplierItem>> UnsyncedSuppliersByProductId { get; init; }
         public required Dictionary<string, int> UnsyncedQuantityByProductId { get; init; }
+        public required Dictionary<string, decimal> VatRateByProductId { get; init; }
     }
 
     private async Task<SupplyEnrichmentMaps> LoadSupplyEnrichmentMapsAsync()
@@ -142,6 +143,35 @@ public class ProductService
             .Include( sp => sp.Supply )
             .ThenInclude( s => s.Supplier )
             .ToListAsync();
+
+        Dictionary<string, decimal> supplyVatByProductId = supplyProducts
+            .GroupBy( sp => ShopifyIds.NormalizeProductId( sp.ShopifyProductId ) )
+            .Where( g => !string.IsNullOrWhiteSpace( g.Key ) )
+            .ToDictionary(
+                g => g.Key,
+                g => g
+                    .OrderByDescending( sp => sp.Supply.Date )
+                    .ThenByDescending( sp => sp.Supply.Id )
+                    .ThenByDescending( sp => sp.Id )
+                    .Select( sp => NormalizeCatalogVatRate( sp.VatRatePercent ) )
+                    .First(),
+                StringComparer.OrdinalIgnoreCase
+            );
+
+        Dictionary<string, decimal> vatRateByProductId = new( supplyVatByProductId, StringComparer.OrdinalIgnoreCase );
+        List<ProductVatRate> overrides = await _db.ProductVatRates
+            .AsNoTracking()
+            .ToListAsync();
+        foreach (ProductVatRate row in overrides)
+        {
+            string productId = ShopifyIds.NormalizeProductId( row.ShopifyProductId );
+            if (string.IsNullOrWhiteSpace( productId ))
+            {
+                continue;
+            }
+
+            vatRateByProductId[productId] = NormalizeCatalogVatRate( row.VatRatePercent );
+        }
 
         Dictionary<string, HashSet<string>> suppliersByProductId = supplyProducts
             .GroupBy( sp => ShopifyIds.NormalizeProductId( sp.ShopifyProductId ) )
@@ -244,8 +274,12 @@ public class ProductService
             LastSyncedSupplierByProductId = lastSyncedSupplierByProductId,
             UnsyncedSuppliersByProductId = unsyncedSuppliersByProductId,
             UnsyncedQuantityByProductId = unsyncedQuantityByProductId,
+            VatRateByProductId = vatRateByProductId,
         };
     }
+
+    private static decimal NormalizeCatalogVatRate( decimal value ) =>
+        value == 5m ? 5m : 23m;
 
     private static List<ProductWithSuppliersListItem> MapCatalogProducts(
         IReadOnlyList<ShopifyCatalogProduct> catalogProducts,
@@ -273,6 +307,11 @@ public class ProductService
             bool hasSupplyQuantityOverride =
                 maps.UnsyncedQuantityByProductId.TryGetValue( product.ProductId, out int overrideQuantity );
             int effectiveQuantity = hasSupplyQuantityOverride ? overrideQuantity : product.TotalInventory;
+            decimal vatRatePercent = maps.VatRateByProductId.TryGetValue(
+                product.ProductId,
+                out decimal configuredVat )
+                ? configuredVat
+                : 23m;
 
             result.Add( new ProductWithSuppliersListItem
             {
@@ -291,11 +330,53 @@ public class ProductService
                 Variants = product.Variants,
                 SupplierPrices = supplierPrices ?? [],
                 OverpaidLines = [],
-                ShopifySalePrice = product.SalePrice
+                ShopifySalePrice = product.SalePrice,
+                VatRatePercent = vatRatePercent
             } );
         }
 
         return result;
+    }
+
+    public async Task<decimal> UpdateProductVatRateAsync( string shopifyProductId, decimal vatRatePercent )
+    {
+        if (string.IsNullOrWhiteSpace( shopifyProductId ))
+        {
+            throw new InvalidOperationException( "Не зададзены Shopify ID прадукту." );
+        }
+
+        decimal normalizedRate = NormalizeCatalogVatRate( vatRatePercent );
+        if (vatRatePercent != 5m && vatRatePercent != 23m)
+        {
+            throw new InvalidOperationException( "Стаўка VAT павінна быць 5 або 23." );
+        }
+
+        string normalizedId = ShopifyIds.NormalizeProductId( shopifyProductId.Trim() );
+        if (string.IsNullOrWhiteSpace( normalizedId ))
+        {
+            throw new InvalidOperationException( "Некарэктны Shopify ID прадукту." );
+        }
+
+        ProductVatRate? existing = await _db.ProductVatRates
+            .FirstOrDefaultAsync( x => x.ShopifyProductId == normalizedId );
+        DateTime now = DateTime.UtcNow;
+        if (existing is null)
+        {
+            _db.ProductVatRates.Add( new ProductVatRate
+            {
+                ShopifyProductId = normalizedId,
+                VatRatePercent = normalizedRate,
+                UpdatedAtUtc = now
+            } );
+        }
+        else
+        {
+            existing.VatRatePercent = normalizedRate;
+            existing.UpdatedAtUtc = now;
+        }
+
+        await _db.SaveChangesAsync();
+        return normalizedRate;
     }
 
     public async Task<ProductSyncResult> SyncUnsyncedSupplierRowAsync( string shopifyProductId, int supplierId )
@@ -465,6 +546,11 @@ public class ProductService
             .ThenByDescending( x => x.SupplyId )
             .ToList();
 
+        // History reads InventoryProductSales for months without a VAT report.
+        // Refresh that cache here — otherwise recent Shopify sales stay invisible
+        // until someone force-refreshes supplier inventory.
+        await _salesCache.EnsureFreshAsync();
+
         List<ProductHistorySaleEvent> sales = await _ledger.GetSaleEventsForProductAsync(
             normalizedProductId,
             normalizedVariantFilter,
@@ -582,6 +668,54 @@ public class ProductService
             .ThenByDescending( x => x.OfferId )
             .ToList();
 
+        List<ConsignmentTransferLine> consignmentLines = await _db.ConsignmentTransferLines
+            .AsNoTracking()
+            .Include( x => x.Transfer )
+            .ThenInclude( t => t.Seller )
+            .Where( x => productIdCandidates.Contains( x.ShopifyProductId ) )
+            .ToListAsync();
+
+        List<ProductHistoryConsignmentEvent> consignmentTransfers = consignmentLines
+            .Where( x => ProductLedgerService.MatchesVariantFilter(
+                VariantLegacyDefaults.ResolveVariantId(
+                    normalizedProductId,
+                    x.ShopifyVariantId,
+                    defaultVariantByProduct,
+                    variantIdByTitle,
+                    legacySaleVariantByProduct ),
+                ResolveVariantTitle(
+                    VariantLegacyDefaults.ResolveVariantId(
+                        normalizedProductId,
+                        x.ShopifyVariantId,
+                        defaultVariantByProduct,
+                        variantIdByTitle,
+                        legacySaleVariantByProduct ),
+                    variantTitles ),
+                normalizedVariantFilter,
+                filterVariantTitle ) )
+            .Select( x =>
+            {
+                string variantId = VariantLegacyDefaults.ResolveVariantId(
+                    normalizedProductId,
+                    x.ShopifyVariantId,
+                    defaultVariantByProduct,
+                    variantIdByTitle,
+                    legacySaleVariantByProduct );
+                return new ProductHistoryConsignmentEvent
+                {
+                    DateUtc = x.Transfer.TransferredAtUtc.ToString( "O" ),
+                    TransferId = x.TransferId,
+                    SellerName = x.Transfer.Seller?.CompanyName ?? string.Empty,
+                    ShopifyVariantId = variantId,
+                    VariantTitle = ResolveVariantTitle( variantId, variantTitles ),
+                    Quantity = x.Quantity,
+                    DecreaseStock = x.Transfer.DecreaseStock,
+                };
+            } )
+            .OrderByDescending( x => x.DateUtc, StringComparer.Ordinal )
+            .ThenByDescending( x => x.TransferId )
+            .ToList();
+
         return new ProductHistoryResponse
         {
             ShopifyProductId = normalizedProductId,
@@ -589,7 +723,8 @@ public class ProductService
             Supplies = supplies,
             Sales = sales,
             Payments = payments,
-            BukinistkaOffers = bukinistkaOffers
+            BukinistkaOffers = bukinistkaOffers,
+            ConsignmentTransfers = consignmentTransfers,
         };
     }
 

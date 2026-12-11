@@ -10,6 +10,7 @@ export type VatReportPolandDetailRow = {
   shippingGrossAmount: number;
   shippingNetAmount: number;
   invoiceFileName: string;
+  comment: string;
   items: VatReportPolandDetailItem[];
 };
 

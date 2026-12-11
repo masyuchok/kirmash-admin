@@ -57,8 +57,12 @@ public class KirmaBukinistkaPosSaleDto
     public string ShopifyVariantId { get; set; } = string.Empty;
     public int Quantity { get; set; }
     public string ProductName { get; set; } = string.Empty;
+    /// <summary>Shopify product type (e.g. «Кніга»).</summary>
+    public string? ProductType { get; set; }
     public decimal? GrossUnitCost { get; set; }
     public string? SupplierName { get; set; }
+    /// <summary>ISBN / barcode from Odoo product when available.</summary>
+    public string? Isbn { get; set; }
     public bool IsOwnStock { get; set; }
     public DateTime SoldAtUtc { get; set; }
     public DateTime CreatedAtUtc { get; set; }

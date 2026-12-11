@@ -68,6 +68,11 @@ namespace backend.Migrations
                     b.Property<bool>("IsFromRecurring")
                         .HasColumnType("boolean");
 
+                    b.Property<bool>("IncludeInExpenses")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(true);
+
                     b.Property<int>("Kind")
                         .HasColumnType("integer");
 
@@ -559,7 +564,8 @@ namespace backend.Migrations
                     b.HasIndex("SoldAtUtc");
 
                     b.HasIndex("ShopifyOrderId", "ShopifyProductId", "ShopifyVariantId", "OfferId")
-                        .IsUnique();
+                        .IsUnique()
+                        .HasFilter("\"IsCancelled\" = FALSE");
 
                     b.ToTable("KirmaBukinistkaShopifyDeliverySyncs");
                 });
@@ -1062,6 +1068,10 @@ namespace backend.Migrations
                         .HasColumnType("integer");
 
                     NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("Comment")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
 
                     b.Property<decimal>("GrossAmount")
                         .HasColumnType("numeric(12,2)");

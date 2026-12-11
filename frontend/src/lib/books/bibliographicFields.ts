@@ -78,9 +78,10 @@ function looksLikePersonName(t: string): boolean {
   const tokens = t.split(/\s+/).filter(Boolean);
   if (tokens.length < 1 || tokens.length > 5) return false;
   for (const token of tokens) {
+    // Typographic apostrophes (Салабэр’я) + Bel/Ukr letters.
     if (
-      /^[A-Za-zА-Яа-яЁёІіЎў'\-]+\.?$/.test(token) ||
-      /^[A-Za-zА-Яа-яЁёІіЎў]\.$/.test(token)
+      /^[A-Za-zА-Яа-яЁёІіЇїЄєЎўҐґ''’‘ʻʼ\-]+\.?$/.test(token) ||
+      /^[A-Za-zА-Яа-яЁёІіЇїЄєЎўҐґ]\.$/.test(token)
     ) {
       continue;
     }
@@ -108,11 +109,18 @@ export function normalizeLanguage(
   };
   if (/беларус|belarus|белорус|\bbe\b/.test(t)) add('беларуская');
   if (/польск|polish|polski|\bpl\b/.test(t)) add('польская');
-  if (/руск|русск|russian|rosyjski|\bru\b/.test(t)) add('руская');
+  // Negative lookbehind: "руск" inside "беларуская" must not count as Russian.
+  if (/(?<![а-яёіўА-ЯЁІЎ])(?:руск|русск)|russian|rosyjski|\bru\b/.test(t))
+    add('руская');
   if (/англел|англий|english|angielski|\ben\b/.test(t)) add('англійская');
   if (/украін|украин|ukrain|ukraińsk|\buk\b/.test(t)) add('украінская');
   if (/літоў|литов|lithuan|litewsk|\blt\b/.test(t)) add('літоўская');
-  if (labels.length) return labels.join(', ');
+  if (labels.length === 1) return labels[0];
+  // Multi-label only when the source explicitly lists several languages.
+  if (labels.length > 1 && /[,;/|+]|\sі\s|\sи\s|\sand\s|\//i.test(collapsed)) {
+    return labels.join(', ');
+  }
+  if (labels.length > 1) return labels[0];
   if (
     collapsed.length >= 2 &&
     collapsed.length <= 40 &&
@@ -158,7 +166,8 @@ export function extractExplicitLanguage(
   const t = piece.toLowerCase();
   if (/беларус|belarus|белорус|\bbe\b/.test(t)) return 'беларуская';
   if (/польск|polish|polski|\bpl\b/.test(t)) return 'польская';
-  if (/руск|русск|russian|rosyjski|\bru\b/.test(t)) return 'руская';
+  if (/(?<![а-яёіўА-ЯЁІЎ])(?:руск|русск)|russian|rosyjski|\bru\b/.test(t))
+    return 'руская';
   if (/англел|англий|english|angielski|\ben\b/.test(t)) return 'англійская';
   if (/украін|украин|ukrain|ukraińsk|\buk\b/.test(t)) return 'украінская';
   if (/літоў|литов|lithuan|litewsk|\blt\b/.test(t)) return 'літоўская';
@@ -291,27 +300,55 @@ export function extractPublisherFromText(
   return v;
 }
 
+/** Shopify metafield translator — person name, or legacy "з {мова}". */
 export function normalizeTranslation(
   raw: string | null | undefined
 ): string | null {
   if (raw == null) return null;
-  const t = collapse(raw);
+  let t = collapse(raw);
   const m = t.match(
     /(?:пераклад|перевод|przekład|tłumaczenie|translated?\s+from|translation\s+from)\s*(?:з|с|z|from)?\s*([^\n,;.|]{2,40})/i
   );
   if (m) {
-    const lang = m[1].trim().replace(/^[,;.:]+|[,;.:]+$/g, '');
-    if (lang.length >= 2 && lang.length <= 40) {
-      return `з ${normalizeLanguage(lang) || lang}`;
+    const captured = m[1].trim().replace(/^[,;.:]+|[,;.:]+$/g, '');
+    if (looksLikePersonName(captured)) return captured;
+    if (
+      captured.length >= 2 &&
+      captured.length <= 40 &&
+      /^(?:беларус|польск|руск|русск|англел|украін|літоў|english|polish|russian|belarus)/i.test(
+        captured
+      )
+    ) {
+      return `з ${normalizeLanguage(captured) || captured}`;
     }
   }
+  t = t
+    .replace(
+      /^(?:пераклад(?:чык)?|перевод(?:чик)?|translator|tłumacz(?:enie)?|тлумач)\s*:?\s*/i,
+      ''
+    )
+    .trim()
+    .replace(/^[,;.:|]+|[,;.:|]+$/g, '');
+  if (looksLikePersonName(t)) return t;
   if (
-    /пераклад|перевод|przekład|tłumaczen|translat/i.test(t) &&
+    /пераклад|перевод|przekład|tłumaczen|translat/i.test(collapse(raw)) &&
+    t.length >= 2 &&
     t.length <= 80
   ) {
     return t;
   }
   return null;
+}
+
+export function extractTranslatorFromText(
+  raw: string | null | undefined
+): string | null {
+  if (raw == null) return null;
+  const m = String(raw).match(
+    /(?:пераклад(?:чык)?|перевод(?:чик)?|translator|tłumacz|тлумач)\s*:?\s*([^\n|;]{2,60})/i
+  );
+  if (!m) return null;
+  return normalizeTranslation(m[0]);
 }
 
 export function normalizeYear(raw: string | null | undefined): number | null {
@@ -351,7 +388,7 @@ export function isIllustratorAttributeLabel(
   taxonomy: string,
   attrName: string
 ): boolean {
-  return /illustrat|ilustrat|ілюстрат|иллюстрат|мастак|художник/i.test(
+  return /illustrat|ilustrat|ілюстрат|ілюстрац|иллюстрат|иллюстрац|мастак|художник/i.test(
     `${taxonomy} ${attrName}`
   );
 }
@@ -385,7 +422,7 @@ export function isTranslationAttributeLabel(
   taxonomy: string,
   attrName: string
 ): boolean {
-  return /transl|пераклад|перевод|przekład|przeklad|tłumacz|tlumacz/i.test(
+  return /transl|пераклад|перевод|переводчик|przekład|przeklad|tłumacz|tlumacz|тлумач/i.test(
     `${taxonomy} ${attrName}`
   );
 }

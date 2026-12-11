@@ -98,12 +98,33 @@ public class KirmaBukinistkaOfferAcceptByKirmaRequest
     public string? ShopifyVariantId { get; set; }
     /// <summary>New Shopify sale price; null/omitted keeps current variant price.</summary>
     public decimal? SalePrice { get; set; }
+    /// <summary>Product VAT % for Kirma catalog/reports (5 or 23). Defaults to 5.</summary>
+    public decimal? VatRatePercent { get; set; }
+
+    /// <summary>
+    /// When true (assignment accept), also record a Kirma supply line.
+    /// Shopify stock is already applied on accept — the line uses SyncWithShopify=false.
+    /// </summary>
+    public bool IncludeInSupply { get; set; }
+
+    /// <summary>Existing supply to append to; null/0 creates a new supply.</summary>
+    public int? SupplyId { get; set; }
+
+    /// <summary>Required when creating a new supply (IncludeInSupply and no SupplyId).</summary>
+    public int? SupplierId { get; set; }
+
+    /// <summary>Date for a new supply; ignored when appending to SupplyId.</summary>
+    public DateOnly? SupplyDate { get; set; }
+
+    /// <summary>Optional note for a new supply; ignored when appending to SupplyId.</summary>
+    public string? SupplyNote { get; set; }
 }
 
 public class KirmaBukinistkaOfferAcceptByKirmaResultDto
 {
     public KirmaBukinistkaOfferDto Offer { get; set; } = new();
     public string? ShopifySyncWarning { get; set; }
+    public int? SupplyId { get; set; }
 }
 
 public class KirmaBukinistkaOfferShopifySalePriceRequest
@@ -156,6 +177,10 @@ public class KirmaBukinistkaOfferCreateShopifyProductPreviewDto
     public string ProductAuthor { get; set; } = string.Empty;
     public decimal GrossUnitCost { get; set; }
     public decimal? OdooListPrice { get; set; }
+    /// <summary>Current Odoo qty_available for the offer's product (preferred stock to put on the new card).</summary>
+    public int? OdooQuantityInStock { get; set; }
+    /// <summary>Quantity from the Bukinistka offer row.</summary>
+    public int OfferQuantity { get; set; }
     public string? Vendor { get; set; }
     public string? ProductType { get; set; }
     public string? BarcodeDigits { get; set; }

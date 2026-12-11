@@ -182,6 +182,9 @@ public static class ShopifyGraphqlQueries
                         name
                         value
                       }
+                      image {
+                        url
+                      }
                     }
                   }
                 }
@@ -242,6 +245,9 @@ public static class ShopifyGraphqlQueries
                         name
                         value
                       }
+                      image {
+                        url
+                      }
                     }
                   }
                 }
@@ -253,6 +259,29 @@ public static class ShopifyGraphqlQueries
             pageInfo {
               hasNextPage
               endCursor
+            }
+          }
+        }
+        """;
+
+    /// <summary>
+    /// Variant featured image + MediaImage gallery (used when REST image_id/variant_ids are empty).
+    /// </summary>
+    public const string ProductVariantMedia = """
+        query ProductVariantMedia($id: ID!) {
+          productVariant(id: $id) {
+            id
+            image {
+              url
+            }
+            media(first: 20) {
+              nodes {
+                ... on MediaImage {
+                  image {
+                    url
+                  }
+                }
+              }
             }
           }
         }

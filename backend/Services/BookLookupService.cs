@@ -13,7 +13,6 @@ namespace backend.Services;
 public sealed class BookLookupService
 {
     private const int MaxFileBytes = 8 * 1024 * 1024;
-    private const int ResultsPerSearch = 5;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -24,9 +23,9 @@ public sealed class BookLookupService
     private readonly IConfiguration _config;
     private readonly ILogger<BookLookupService> _logger;
     private readonly TavilySearchService _tavily;
-    private readonly BookLookupSessionStore _sessions;
     private readonly BookTempMediaStore _tempMedia;
     private readonly ShopifyInventoryService _shopifyInventory;
+    private readonly ShopifyProductTranslationService _productTranslations;
     private readonly BookCoverStylizer _coverStylizer;
     private readonly IHttpContextAccessor _httpContextAccessor;
     private readonly IRemoteImageFetcher _imageFetcher;
@@ -36,9 +35,9 @@ public sealed class BookLookupService
         IConfiguration config,
         ILogger<BookLookupService> logger,
         TavilySearchService tavily,
-        BookLookupSessionStore sessions,
         BookTempMediaStore tempMedia,
         ShopifyInventoryService shopifyInventory,
+        ShopifyProductTranslationService productTranslations,
         BookCoverStylizer coverStylizer,
         IHttpContextAccessor httpContextAccessor,
         IRemoteImageFetcher imageFetcher )
@@ -47,9 +46,9 @@ public sealed class BookLookupService
         _config = config;
         _logger = logger;
         _tavily = tavily;
-        _sessions = sessions;
         _tempMedia = tempMedia;
         _shopifyInventory = shopifyInventory;
+        _productTranslations = productTranslations;
         _coverStylizer = coverStylizer;
         _httpContextAccessor = httpContextAccessor;
         _imageFetcher = imageFetcher;
@@ -57,15 +56,80 @@ public sealed class BookLookupService
 
 
     /// <summary>
-    /// Manual URL: pull title/author from the page into a candidate for the create form.
-    /// When Cloudflare blocks our server, falls back to Tavily search/extract, then URL slug.
+    /// Fetch product-page HTML and return gallery/cover image URLs only (Shoper, Woo, …).
+    /// Used when the main from-url path returned bibliographic fields without a cover.
     /// </summary>
-    public async Task<BookLookupCandidateDto> ImportFromUrlAsync(
-        string? sessionId,
+    public async Task<BookPageImagesDto> ExtractPageImagesAsync(
         string url,
         CancellationToken cancellationToken )
     {
-        _ = sessionId;
+        string trimmed = (url ?? string.Empty).Trim();
+        if (!Uri.TryCreate( trimmed, UriKind.Absolute, out Uri? uri )
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            throw new InvalidOperationException( "Укажыце карэктную http(s) спасылку." );
+        }
+
+        string cleanUrl = CleanProductUrl( uri );
+        PageTitleHints pageHints = await TryFetchPageTitleHintsAsync(
+            cleanUrl,
+            cancellationToken );
+        string? html = pageHints.RawHtml;
+        if (string.IsNullOrWhiteSpace( html ))
+        {
+            try
+            {
+                TavilyExtractResult? extracted = await _tavily.ExtractAsync(
+                    cleanUrl,
+                    cancellationToken );
+                html = extracted?.RawContent;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning( ex, "page-images extract failed for {Url}", cleanUrl );
+            }
+        }
+
+        List<string> gallery = string.IsNullOrWhiteSpace( html )
+            ? new List<string>()
+            : ExtractCatalogGalleryImageUrls( html, cleanUrl );
+
+        string? cover = gallery.Count > 0
+            ? gallery[0]
+            : PreferRealCoverImageUrl(
+                pageUrl: cleanUrl,
+                pageHints.OgImage,
+                DecodeHtml( ExtractMetaContent( html ?? string.Empty, "og:image" ) ),
+                DecodeHtml( ExtractMetaContent( html ?? string.Empty, "twitter:image" ) ) );
+
+        // Never return site logos as the cover.
+        if (!string.IsNullOrWhiteSpace( cover ) && IsLikelySiteLogoImage( cover, attrs: null ))
+        {
+            cover = null;
+        }
+
+        List<string> additional = FilterAdditionalImageUrls(
+            cleanUrl,
+            cover,
+            gallery.Count > 1 ? gallery.Skip( 1 ).ToList() : null )
+            ?? new List<string>();
+
+        return new BookPageImagesDto
+        {
+            CoverImageUrl = cover,
+            AdditionalImageUrls = additional,
+            Url = cleanUrl,
+        };
+    }
+
+    /// <summary>
+    /// Manual URL: pull title/author from the page into a candidate for the create form.
+    /// When Cloudflare blocks our server, falls back to Tavily extract and shop APIs.
+    /// </summary>
+    public async Task<BookLookupCandidateDto> ImportFromUrlAsync(
+        string url,
+        CancellationToken cancellationToken )
+    {
         string trimmed = (url ?? string.Empty).Trim();
         if (!Uri.TryCreate( trimmed, UriKind.Absolute, out Uri? uri )
             || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
@@ -155,6 +219,33 @@ public sealed class BookLookupService
             _logger.LogWarning( ex, "from-url Woo store failed for {Url}", cleanUrl );
         }
 
+        try
+        {
+            BookLookupCandidateDto? fromShopify = await TryImportUrlViaShopifyProductJsonAsync(
+                cleanUrl,
+                cancellationToken );
+            if (fromShopify is not null && !string.IsNullOrWhiteSpace( fromShopify.Title ))
+            {
+                fromShopify.Source = "manual";
+                fromShopify.Url = cleanUrl;
+                heuristic = PreferRicherCandidate( heuristic, fromShopify );
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning( ex, "from-url Shopify product.json failed for {Url}", cleanUrl );
+        }
+
+        // Ensure AI sees the literary blurb even when plain-text truncation drops the tab body.
+        if (!string.IsNullOrWhiteSpace( heuristic?.Description )
+            && !LooksLikeJunkDescription( heuristic.Description ))
+        {
+            string blurb = heuristic.Description.Trim();
+            pageBlob = string.IsNullOrWhiteSpace( pageBlob )
+                ? blurb
+                : TruncateForPrompt( blurb + "\n\n" + pageBlob, 14000 );
+        }
+
         BookLookupCandidateDto? ai = await TryParseProductPageWithAiAsync(
             cleanUrl,
             pageBlob,
@@ -162,37 +253,55 @@ public sealed class BookLookupService
             cancellationToken );
 
         BookLookupCandidateDto? best = MergePreferAi( ai, heuristic );
-        if (best is null || string.IsNullOrWhiteSpace( best.Title ))
+        // AI/og often return a short prefix of the full «Апісанне» — keep the longer scrape.
+        if (best is not null && heuristic is not null)
         {
-            BookLookupCandidateDto? fromIndex = await TryImportUrlViaIndexerAsync(
-                cleanUrl,
-                cancellationToken );
-            if (fromIndex is not null)
-            {
-                fromIndex.Source = "manual";
-                fromIndex.Url = cleanUrl;
-                best = PreferRicherCandidate( best, fromIndex );
-            }
-
-            BookLookupCandidateDto? fromWeb = await TryImportUrlViaWebMentionsAsync(
-                cleanUrl,
-                cancellationToken );
-            if (fromWeb is not null)
-            {
-                fromWeb.Source = "manual";
-                fromWeb.Url = cleanUrl;
-                best = PreferRicherCandidate( best, fromWeb );
-            }
+            best.Description = PreferRicherDescription(
+                best.Description,
+                heuristic.Description );
+            best.CoverImageUrl = PreferRealCoverImageUrl(
+                pageUrl: cleanUrl,
+                best.CoverImageUrl,
+                heuristic.CoverImageUrl );
+            best.AdditionalImageUrls = PreferRicherAdditionalImages(
+                best.AdditionalImageUrls,
+                heuristic.AdditionalImageUrls );
         }
 
         if (best is not null && !string.IsNullOrWhiteSpace( best.Title ))
         {
             best = PostProcessCatalogCandidate( best );
+            if (string.IsNullOrWhiteSpace( best.CoverImageUrl ))
+            {
+                try
+                {
+                    BookPageImagesDto pageImages = await ExtractPageImagesAsync(
+                        cleanUrl,
+                        cancellationToken );
+                    if (!string.IsNullOrWhiteSpace( pageImages.CoverImageUrl ))
+                    {
+                        best.CoverImageUrl = pageImages.CoverImageUrl;
+                        if ((pageImages.AdditionalImageUrls?.Count ?? 0) > 0)
+                        {
+                            best.AdditionalImageUrls = pageImages.AdditionalImageUrls;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "from-url cover backfill failed for {Url}",
+                        cleanUrl );
+                }
+            }
+
             _logger.LogInformation(
-                "Book lookup from-url: {Url} → {Title} / {Author} (ai={HasAi})",
+                "Book lookup from-url: {Url} → {Title} / {Author} cover={HasCover} (ai={HasAi})",
                 cleanUrl,
                 best.Title,
                 best.Author,
+                !string.IsNullOrWhiteSpace( best.CoverImageUrl ),
                 ai is not null );
             return best;
         }
@@ -226,82 +335,34 @@ public sealed class BookLookupService
                 NormalizeAuthorCandidate( heuristic.Author ) ),
             Isbn = FirstNonEmpty( ai.Isbn, heuristic.Isbn ),
             Publisher = FirstNonEmpty( ai.Publisher, heuristic.Publisher ),
-            Description = FirstNonEmpty(
+            // Prefer fuller page/JSON-LD blurb over short AI/og preview.
+            Description = PreferRicherDescription(
                 CapDescription( ai.Description ),
                 CapDescription( heuristic.Description ) ),
-            CoverImageUrl = PreferRealCoverImageUrl( ai.CoverImageUrl, heuristic.CoverImageUrl ),
-            AdditionalImageUrls = heuristic.AdditionalImageUrls?.Count > 0
-                ? heuristic.AdditionalImageUrls
-                : ai.AdditionalImageUrls,
+            CoverImageUrl = PreferRealCoverImageUrl(
+                pageUrl: FirstNonEmpty( ai.Url, heuristic.Url ),
+                ai.CoverImageUrl,
+                heuristic.CoverImageUrl ),
+            AdditionalImageUrls = PreferRicherAdditionalImages(
+                heuristic.AdditionalImageUrls,
+                ai.AdditionalImageUrls ),
             WeightKg = ai.WeightKg is > 0 ? ai.WeightKg : heuristic.WeightKg,
             SalePrice = ai.SalePrice is > 0 ? ai.SalePrice : heuristic.SalePrice,
-            CoverType = FirstNonEmpty( ai.CoverType, heuristic.CoverType ),
-            AgeRating = FirstNonEmpty( ai.AgeRating, heuristic.AgeRating ),
+            // Shop labeled fields beat AI guesses.
+            CoverType = FirstNonEmpty( heuristic.CoverType, ai.CoverType ),
+            AgeRating = FirstNonEmpty( heuristic.AgeRating, ai.AgeRating ),
             Format = FirstNonEmpty( ai.Format, heuristic.Format ),
-            Illustrator = FirstNonEmpty( ai.Illustrator, heuristic.Illustrator ),
+            Illustrator = FirstNonEmpty( heuristic.Illustrator, ai.Illustrator ),
             Language = FirstNonEmpty( ai.Language, heuristic.Language ),
-            PlaceOfPublication = FirstNonEmpty(
-                ai.PlaceOfPublication,
-                heuristic.PlaceOfPublication ),
+            PlaceOfPublication = BookBibliographicFields.NormalizePlace(
+                FirstNonEmpty( ai.PlaceOfPublication, heuristic.PlaceOfPublication ) ),
             PageCount = ai.PageCount is > 0 ? ai.PageCount : heuristic.PageCount,
-            Translation = FirstNonEmpty( ai.Translation, heuristic.Translation ),
+            Translation = FirstNonEmpty( heuristic.Translation, ai.Translation ),
             Year = ai.Year is > 0 ? ai.Year : heuristic.Year,
             Url = FirstNonEmpty( ai.Url, heuristic.Url ) ?? ai.Url,
             Source = "manual",
             Snippet = FirstNonEmpty( ai.Snippet, heuristic.Snippet ),
         } );
-    }
-
-    private async Task<BookLookupCandidateDto> FinalizeFromUrlCandidateAsync(
-        BookLookupCandidateDto candidate,
-        string cleanUrl,
-        string? pageBlob,
-        CancellationToken cancellationToken )
-    {
-        candidate.Url = cleanUrl;
-        candidate.Source = "manual";
-
-        string? blob = pageBlob;
-        if ((blob?.Length ?? 0) < 400)
-        {
-            try
-            {
-                PageTitleHints hints = await TryFetchPageTitleHintsAsync(
-                    cleanUrl,
-                    cancellationToken );
-                blob = FirstNonEmpty(
-                    TruncateForPrompt(
-                        HtmlToPlainPreserveLines( hints.RawHtml ?? string.Empty ),
-                        14000 ),
-                    hints.Description,
-                    blob,
-                    candidate.Description,
-                    candidate.Snippet );
-
-                if ((blob?.Length ?? 0) < 400)
-                {
-                    TavilyExtractResult? extracted = await _tavily.ExtractAsync(
-                        cleanUrl,
-                        cancellationToken );
-                    if (!string.IsNullOrWhiteSpace( extracted?.RawContent ))
-                    {
-                        blob = TruncateForPrompt( extracted.RawContent, 14000 );
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug( ex, "AI enrich: page re-fetch failed for {Url}", cleanUrl );
-            }
-        }
-
-        BookLookupCandidateDto? ai = await TryParseProductPageWithAiAsync(
-            cleanUrl,
-            blob,
-            candidate,
-            cancellationToken );
-        return MergePreferAi( ai, candidate )
-            ?? PostProcessCatalogCandidate( candidate );
     }
 
     private async Task<BookLookupCandidateDto?> TryParseProductPageWithAiAsync(
@@ -333,11 +394,14 @@ public sealed class BookLookupService
             Rules:
             - title = book title ONLY (no author, no shop name).
             - author = person name(s), never buttons like "Add to cart".
-            - description = main product blurb only; no related products, tags, nav, scripts.
+            - author order MUST be GivenName Surname (імя, потым прозвішча), e.g. "Крысьціна Сабаляўскайце", never "Сабаляўскайце Крысьціна".
+            - If the page lists Surname GivenName, reorder to GivenName Surname.
+            - description = main literary blurb about the book only (Апісанне). NEVER loyalty, shipping, unread/condition, Category/Media breadcrumbs.
+            - placeOfPublication = city/town ONLY (e.g. Мінск, Варшава, Вільня). NEVER a sentence or book blurb start.
             - salePrice = numeric price as shown (e.g. 6 for £6.00); null if unknown.
             - coverType = "soft" or "hard" when page says soft/paperback/мяккая/твёрдая; else null.
             - language = language of the book text (e.g. беларуская), not the shop UI language.
-            - format like 130×200 when dimensions given.
+            - format like 130×200 мм when dimensions given (keep mm/мм units).
             - Use null for unknown fields. Prefer Cyrillic Belarusian names when present on page.
             """;
 
@@ -469,7 +533,9 @@ public sealed class BookLookupService
         }
 
         string? description = CapDescription( ReadJsonFlexibleString( root, "description" ) );
-        string? cover = PreferRealCoverImageUrl( ReadJsonFlexibleString( root, "coverImageUrl" ) );
+        string? cover = PreferRealCoverImageUrl(
+            pageUrl: null,
+            ReadJsonFlexibleString( root, "coverImageUrl" ) );
         decimal? salePrice = ReadJsonFlexibleDecimal( root, "salePrice" );
         if (salePrice is <= 0 or > 100_000)
         {
@@ -621,7 +687,8 @@ public sealed class BookLookupService
                 return current;
             }
 
-            return incoming ?? current;
+            // Both junk/empty — never keep chrome like "Category / Media > Books".
+            return null;
         }
 
         string? author = PreferClean( primary.Author, secondary.Author, junkCheck: true );
@@ -638,10 +705,13 @@ public sealed class BookLookupService
             Isbn = FirstNonEmpty( primary.Isbn, secondary.Isbn ),
             Publisher = FirstNonEmpty( primary.Publisher, secondary.Publisher ),
             Description = PreferClean( primary.Description, secondary.Description, junkCheck: true ),
-            CoverImageUrl = PreferRealCoverImageUrl( primary.CoverImageUrl, secondary.CoverImageUrl ),
-            AdditionalImageUrls = primary.AdditionalImageUrls?.Count > 0
-                ? primary.AdditionalImageUrls
-                : secondary.AdditionalImageUrls,
+            CoverImageUrl = PreferRealCoverImageUrl(
+                pageUrl: FirstNonEmpty( primary.Url, secondary.Url ),
+                primary.CoverImageUrl,
+                secondary.CoverImageUrl ),
+            AdditionalImageUrls = PreferRicherAdditionalImages(
+                primary.AdditionalImageUrls,
+                secondary.AdditionalImageUrls ),
             WeightKg = primary.WeightKg is > 0 ? primary.WeightKg : secondary.WeightKg,
             SalePrice = primary.SalePrice is > 0 ? primary.SalePrice : secondary.SalePrice,
             CoverType = FirstNonEmpty( primary.CoverType, secondary.CoverType ),
@@ -690,13 +760,468 @@ public sealed class BookLookupService
         c.Title = cleaned;
         c.Author = author;
         c.Description = CapDescription( c.Description );
-        c.CoverImageUrl = PreferRealCoverImageUrl( c.CoverImageUrl );
+        // City only — never keep description snippets AI/heuristics stuffed into place.
+        c.PlaceOfPublication = BookBibliographicFields.NormalizePlace( c.PlaceOfPublication );
+        c.Format = BookBibliographicFields.NormalizeFormat( c.Format ) ?? c.Format;
+        // Resolve relative cover paths (Shoper /userdata/…, /environment/cache/…) against the product URL.
+        c.CoverImageUrl = PreferRealCoverImageUrl( pageUrl: c.Url, c.CoverImageUrl );
+        c.AdditionalImageUrls = FilterAdditionalImageUrls(
+            c.Url,
+            c.CoverImageUrl,
+            c.AdditionalImageUrls );
         if (c.SalePrice is <= 0)
         {
             c.SalePrice = null;
         }
 
         return c;
+    }
+
+    private static List<string>? PreferRicherAdditionalImages(
+        List<string>? primary,
+        List<string>? secondary )
+    {
+        int primaryCount = primary?.Count ?? 0;
+        int secondaryCount = secondary?.Count ?? 0;
+        if (secondaryCount > primaryCount)
+        {
+            return secondary;
+        }
+
+        return primaryCount > 0 ? primary : secondary;
+    }
+
+    private static List<string>? FilterAdditionalImageUrls(
+        string? pageUrl,
+        string? coverImageUrl,
+        List<string>? urls )
+    {
+        if (urls is null || urls.Count == 0)
+        {
+            return urls;
+        }
+
+        string? cover = PreferRealCoverImageUrl( pageUrl, coverImageUrl );
+        HashSet<string> seen = new( StringComparer.OrdinalIgnoreCase );
+        if (!string.IsNullOrWhiteSpace( cover ))
+        {
+            seen.Add( CanonicalProductImageKey( cover ) );
+        }
+
+        List<string> filtered = new();
+        foreach (string raw in urls)
+        {
+            string? abs = PreferRealCoverImageUrl( pageUrl, raw );
+            if (string.IsNullOrWhiteSpace( abs ))
+            {
+                continue;
+            }
+
+            // Drop size/CDN clones of the same photo (Shoper productGfx_w_h, WP -WxH, etc.).
+            if (!seen.Add( CanonicalProductImageKey( abs ) ))
+            {
+                continue;
+            }
+
+            filtered.Add( abs );
+            // Cover is styled separately; extra scraped studio shots (green cyclorama,
+            // size clones) clutter the gallery and are not cut out. Keep at most one.
+            if (filtered.Count >= 1)
+            {
+                break;
+            }
+        }
+
+        return filtered;
+    }
+
+    /// <summary>
+    /// Identity key so thumbnail/full-size CDN variants collapse to one gallery entry.
+    /// </summary>
+    internal static string CanonicalProductImageKey( string url )
+    {
+        string key = (url ?? string.Empty).Trim();
+        if (key.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        int q = key.IndexOf( '?', StringComparison.Ordinal );
+        if (q >= 0)
+        {
+            key = key[..q];
+        }
+
+        int hash = key.IndexOf( '#', StringComparison.Ordinal );
+        if (hash >= 0)
+        {
+            key = key[..hash];
+        }
+
+        key = Uri.UnescapeDataString( key ).ToLowerInvariant();
+
+        // Shopify CDN: …/file_800x.jpg or …/file_800x800.jpg → …/file.jpg
+        key = Regex.Replace(
+            key,
+            @"_\d+x\d*(?=\.(?:jpe?g|png|webp|gif)$)",
+            string.Empty,
+            RegexOptions.IgnoreCase );
+
+        // WordPress: file-300x300.jpg → file.jpg
+        key = Regex.Replace(
+            key,
+            @"-\d{2,4}x\d{2,4}(?=\.(?:jpe?g|png|webp|gif)$)",
+            string.Empty,
+            RegexOptions.IgnoreCase );
+
+        // Shoper cache: …/productGfx_12345_100_150_… or productGfx_12345 → productGfx_12345
+        key = Regex.Replace(
+            key,
+            @"productgfx_(\d+)(?:_\d+)+",
+            "productgfx_$1",
+            RegexOptions.IgnoreCase );
+
+        // Bitrix resize_cache path → iblock original stem (UpgradeCatalogCoverImageUrl may already).
+        key = Regex.Replace(
+            key,
+            @"/upload/resize_cache/iblock/([^/]+)/\d+_\d+_[a-f0-9]+/([^/?#]+)",
+            "/upload/iblock/$1/$2",
+            RegexOptions.IgnoreCase );
+
+        // Filename only as last resort when host paths differ for same file name.
+        try
+        {
+            if (Uri.TryCreate( key, UriKind.Absolute, out Uri? uri ))
+            {
+                string file = Path.GetFileNameWithoutExtension( uri.AbsolutePath );
+                string ext = Path.GetExtension( uri.AbsolutePath );
+                if (!string.IsNullOrWhiteSpace( file ))
+                {
+                    // Keep host+dir+stem without size noise already stripped above.
+                    string dir = uri.AbsolutePath;
+                    int slash = dir.LastIndexOf( '/' );
+                    string parent = slash > 0 ? dir[..slash] : string.Empty;
+                    return $"{uri.Host}{parent}/{file}{ext}";
+                }
+            }
+        }
+        catch
+        {
+            // fall through
+        }
+
+        return key;
+    }
+
+    private async Task<BookLookupCandidateDto?> TryImportUrlViaShopifyProductJsonAsync(
+        string cleanUrl,
+        CancellationToken cancellationToken )
+    {
+        if (!TryGetShopifyProductHandle( cleanUrl, out string host, out string handle ))
+        {
+            return null;
+        }
+
+        string endpoint = $"https://{host}/products/{Uri.EscapeDataString( handle )}.json";
+        HttpClient client = _httpClientFactory.CreateClient( "BookLookupJson" );
+        try
+        {
+            using HttpResponseMessage response = await client.GetAsync( endpoint, cancellationToken );
+            int status = (int)response.StatusCode;
+            string body = await response.Content.ReadAsStringAsync( cancellationToken );
+            string? mediaType = response.Content.Headers.ContentType?.MediaType;
+
+            if (status is 403 or 503
+                || LooksLikeCloudflareOrHtmlPayload( body, mediaType )
+                || !response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning(
+                    "from-url Shopify product.json {Url} → {Status} ct={ContentType}",
+                    endpoint,
+                    status,
+                    mediaType ?? "?" );
+                return null;
+            }
+
+            BookLookupCandidateDto? parsed = TryParseShopifyAjaxProductJson( body, cleanUrl );
+            if (parsed is not null && !string.IsNullOrWhiteSpace( parsed.Title ))
+            {
+                _logger.LogInformation(
+                    "Book lookup from-url via Shopify product.json: {Url} → {Title} images={ImageCount}",
+                    cleanUrl,
+                    parsed.Title,
+                    1
+                    + (parsed.AdditionalImageUrls?.Count ?? 0) );
+            }
+
+            return parsed;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning( ex, "from-url Shopify product.json failed for {Url}", endpoint );
+            return null;
+        }
+    }
+
+    private static bool TryGetShopifyProductHandle(
+        string url,
+        out string host,
+        out string handle )
+    {
+        host = string.Empty;
+        handle = string.Empty;
+        if (!Uri.TryCreate( url, UriKind.Absolute, out Uri? uri ))
+        {
+            return false;
+        }
+
+        Match m = Regex.Match(
+            uri.AbsolutePath ?? string.Empty,
+            @"/products/(?<h>[^/]+)/?",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant );
+        if (!m.Success)
+        {
+            return false;
+        }
+
+        handle = Uri.UnescapeDataString( m.Groups["h"].Value ).Trim().Trim( '/' );
+        if (handle.EndsWith( ".json", StringComparison.OrdinalIgnoreCase ))
+        {
+            handle = handle[..^5];
+        }
+
+        if (string.IsNullOrWhiteSpace( handle )
+            || handle.Contains( '.', StringComparison.Ordinal ))
+        {
+            // Skip asset-like paths under /products/…
+            return false;
+        }
+
+        host = uri.Host.Trim().TrimEnd( '.' );
+        return host.Length > 0;
+    }
+
+    private static BookLookupCandidateDto? TryParseShopifyAjaxProductJson(
+        string body,
+        string cleanUrl )
+    {
+        if (string.IsNullOrWhiteSpace( body )
+            || LooksLikeCloudflareOrHtmlPayload( body, null ))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse( body );
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty( "product", out JsonElement product )
+                || product.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            string title = product.TryGetProperty( "title", out JsonElement titleEl )
+                && titleEl.ValueKind == JsonValueKind.String
+                    ? (titleEl.GetString() ?? string.Empty).Trim()
+                    : string.Empty;
+            if (string.IsNullOrWhiteSpace( title ) || LooksLikeBotWallTitle( title ))
+            {
+                return null;
+            }
+
+            string? bodyHtml = product.TryGetProperty( "body_html", out JsonElement bodyEl )
+                && bodyEl.ValueKind == JsonValueKind.String
+                    ? bodyEl.GetString()
+                    : null;
+            string description = CapDescription(
+                StripHtmlTags( DecodeHtml( bodyHtml ) ?? string.Empty ).Trim() ) ?? string.Empty;
+            string? vendor = product.TryGetProperty( "vendor", out JsonElement vendorEl )
+                && vendorEl.ValueKind == JsonValueKind.String
+                    ? NullIfWhiteSpace( vendorEl.GetString() )
+                    : null;
+
+            List<string> imageUrls = ExtractShopifyAjaxImageUrls( product );
+            string? coverUrl = imageUrls.Count > 0 ? imageUrls[0] : null;
+            List<string> additionalUrls = imageUrls.Skip( 1 ).ToList();
+
+            decimal? salePrice = null;
+            decimal? weightKg = null;
+            if (product.TryGetProperty( "variants", out JsonElement variants )
+                && variants.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement variant in variants.EnumerateArray())
+                {
+                    if (variant.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    if (salePrice is null
+                        && variant.TryGetProperty( "price", out JsonElement priceEl ))
+                    {
+                        string? priceRaw = priceEl.ValueKind switch
+                        {
+                            JsonValueKind.String => priceEl.GetString(),
+                            JsonValueKind.Number => priceEl.GetRawText(),
+                            _ => null
+                        };
+                        if (decimal.TryParse(
+                                priceRaw,
+                                NumberStyles.Any,
+                                CultureInfo.InvariantCulture,
+                                out decimal price )
+                            && price > 0)
+                        {
+                            salePrice = price;
+                        }
+                    }
+
+                    if (weightKg is null
+                        && variant.TryGetProperty( "grams", out JsonElement gramsEl )
+                        && gramsEl.ValueKind == JsonValueKind.Number
+                        && gramsEl.TryGetDecimal( out decimal grams )
+                        && grams > 0)
+                    {
+                        weightKg = Math.Round( grams / 1000m, 3, MidpointRounding.AwayFromZero );
+                    }
+
+                    if (salePrice is not null && weightKg is not null)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            string textBlob = string.Join(
+                "\n",
+                new[] { title, description, vendor }.Where( s => !string.IsNullOrWhiteSpace( s ) ) );
+            string? isbn = ExtractIsbnFromText( textBlob );
+            string? author = ExtractLabeledField(
+                textBlob,
+                "Аўтар",
+                "Автор",
+                "Author",
+                "Аўтары",
+                "Авторы" );
+            author = NormalizeAuthorCandidate( author );
+            if (!string.IsNullOrWhiteSpace( author ))
+            {
+                author = FormatAuthorFirstLast( author, null );
+            }
+
+            (string titleOnly, string? authorFromTitle) = SplitCatalogTitleWithAuthor( title );
+            string cleaned = CleanBookTitle(
+                string.IsNullOrWhiteSpace( titleOnly ) ? title : titleOnly );
+            author ??= NormalizeAuthorCandidate( authorFromTitle ) is string a
+                ? FormatAuthorFirstLast( a, null )
+                : null;
+
+            return new BookLookupCandidateDto
+            {
+                Title = cleaned,
+                Author = author,
+                Isbn = isbn,
+                Publisher = vendor,
+                Description = NullIfWhiteSpace( description ),
+                CoverImageUrl = coverUrl,
+                AdditionalImageUrls = additionalUrls,
+                WeightKg = weightKg,
+                SalePrice = salePrice,
+                CoverType = BookProductCoverType.Normalize(
+                    ExtractLabeledField(
+                        textBlob,
+                        "Тип обложки",
+                        "Тип вокладкі",
+                        "Тип переплёта",
+                        "Тип переплета",
+                        "Вокладка",
+                        "Обложка",
+                        "Переплёт",
+                        "Переплет",
+                        "Binding",
+                        "Cover type",
+                        "Cover",
+                        "Oprawa" ) ),
+                AgeRating = BookAgeRating.Normalize( description )
+                    ?? BookAgeRating.Normalize( textBlob ),
+                Language = BookBibliographicFields.ResolveLanguage( null, description, cleaned ),
+                PageCount = BookBibliographicFields.NormalizePageCount( description ),
+                Year = BookBibliographicFields.NormalizeYear( description ),
+                PlaceOfPublication = BookBibliographicFields.NormalizePlace(
+                    ExtractLabeledField(
+                        textBlob,
+                        "Месца выхаду",
+                        "Месца выдання",
+                        "Место издания",
+                        "Miejsce wydania",
+                        "Place of publication" ) ),
+                Url = cleanUrl,
+                Source = "manual",
+                Snippet = TruncateSnippet( cleaned ),
+            };
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static List<string> ExtractShopifyAjaxImageUrls( JsonElement product )
+    {
+        List<string> urls = new();
+        HashSet<string> seen = new( StringComparer.OrdinalIgnoreCase );
+
+        void TryAdd( string? src )
+        {
+            string? abs = PreferRealCoverImageUrl( pageUrl: null, src );
+            if (string.IsNullOrWhiteSpace( abs ))
+            {
+                return;
+            }
+
+            // Drop Shopify size suffixes (_small, _1024x1024, …) when present.
+            string cleaned = Regex.Replace(
+                abs,
+                @"_(?:pico|icon|thumb|small|compact|medium|large|grande|master|\d+x\d+)(?=\.(?:jpe?g|png|webp|gif))",
+                string.Empty,
+                RegexOptions.IgnoreCase );
+            string final = PreferRealCoverImageUrl( pageUrl: null, cleaned ) ?? abs;
+            if (seen.Add( final ))
+            {
+                urls.Add( final );
+            }
+        }
+
+        if (product.TryGetProperty( "images", out JsonElement images )
+            && images.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement image in images.EnumerateArray())
+            {
+                if (image.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                if (image.TryGetProperty( "src", out JsonElement srcEl )
+                    && srcEl.ValueKind == JsonValueKind.String)
+                {
+                    TryAdd( srcEl.GetString() );
+                }
+            }
+        }
+
+        if (urls.Count == 0
+            && product.TryGetProperty( "image", out JsonElement singular )
+            && singular.ValueKind == JsonValueKind.Object
+            && singular.TryGetProperty( "src", out JsonElement singularSrc )
+            && singularSrc.ValueKind == JsonValueKind.String)
+        {
+            TryAdd( singularSrc.GetString() );
+        }
+
+        return urls;
     }
 
     private async Task<BookLookupCandidateDto?> TryImportUrlViaWooStoreAsync(
@@ -1105,9 +1630,38 @@ public sealed class BookLookupService
             return incoming;
         }
 
-        return ScoreShopCandidate( incoming ) > ScoreShopCandidate( current )
-            ? incoming
-            : current;
+        BookLookupCandidateDto winner =
+            ScoreShopCandidate( incoming ) > ScoreShopCandidate( current )
+                ? incoming
+                : current;
+        BookLookupCandidateDto other = ReferenceEquals( winner, incoming ) ? current : incoming;
+
+        // Scoring picks the overall richer card, but must not discard a fuller blurb/cover
+        // from the other source (HTML full description vs Tavily/AI og: preview).
+        winner.Description = PreferRicherDescription( winner.Description, other.Description );
+        winner.CoverImageUrl = PreferRealCoverImageUrl(
+            pageUrl: FirstNonEmpty( winner.Url, other.Url ),
+            winner.CoverImageUrl,
+            other.CoverImageUrl );
+        winner.AdditionalImageUrls = PreferRicherAdditionalImages(
+            winner.AdditionalImageUrls,
+            other.AdditionalImageUrls );
+        winner.Author = FirstNonEmpty(
+            NormalizeAuthorCandidate( winner.Author ),
+            NormalizeAuthorCandidate( other.Author ) );
+        winner.Isbn = FirstNonEmpty( winner.Isbn, other.Isbn );
+        winner.Publisher = FirstNonEmpty( winner.Publisher, other.Publisher );
+        if ((winner.SalePrice is null or <= 0) && other.SalePrice is > 0)
+        {
+            winner.SalePrice = other.SalePrice;
+        }
+
+        if ((winner.WeightKg is null or <= 0) && other.WeightKg is > 0)
+        {
+            winner.WeightKg = other.WeightKg;
+        }
+
+        return winner;
     }
 
     private static int ScoreShopCandidate( BookLookupCandidateDto c )
@@ -1123,7 +1677,8 @@ public sealed class BookLookupService
         if (!string.IsNullOrWhiteSpace( c.Description )
             && !LooksLikeJunkDescription( c.Description ))
         {
-            score += 2;
+            // Prefer full «Апісанне» over short og: preview when ranking candidates.
+            score += c.Description.Trim().Length >= 120 ? 4 : 2;
         }
 
         if (!string.IsNullOrWhiteSpace( c.CoverImageUrl )
@@ -1409,12 +1964,18 @@ public sealed class BookLookupService
             ?? BookProductCoverType.Normalize(
                 ExtractLabeledField(
                     description ?? string.Empty,
+                    "Тип обложки",
+                    "Тип вокладкі",
+                    "Тип переплёта",
+                    "Тип переплета",
                     "Вокладка",
                     "Обложка",
                     "Переплёт",
                     "Переплет",
                     "Binding",
-                    "Cover" ) );
+                    "Cover type",
+                    "Cover",
+                    "Oprawa" ) );
         string? ageFromDesc = ExtractLabeledField(
             description ?? string.Empty,
             "Возрастные ограничения",
@@ -1439,8 +2000,7 @@ public sealed class BookLookupService
             name );
         int? pageCount = BookBibliographicFields.NormalizePageCount( pageCountAttr )
             ?? BookBibliographicFields.NormalizePageCount( description );
-        string? place = placeAttr
-            ?? BookBibliographicFields.ExtractPlaceFromText( description );
+        string? place = placeAttr;
         string? publisher = NullIfWhiteSpace( publisherAttr )
             ?? BookBibliographicFields.ExtractPublisherFromText( description );
         string? translation = translationAttr
@@ -1749,14 +2309,29 @@ public sealed class BookLookupService
 
         void TryAdd( string? src )
         {
-            if (string.IsNullOrWhiteSpace( src )
-                || !Uri.TryCreate( src.Trim(), UriKind.Absolute, out Uri? uri )
-                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            if (string.IsNullOrWhiteSpace( src ))
             {
                 return;
             }
 
             string trimmed = src.Trim();
+            if (trimmed.StartsWith( "//", StringComparison.Ordinal ))
+            {
+                trimmed = "https:" + trimmed;
+            }
+
+            if (trimmed.Contains( ' ', StringComparison.Ordinal )
+                && !trimmed.StartsWith( "http", StringComparison.OrdinalIgnoreCase ))
+            {
+                trimmed = trimmed.Split( ' ', StringSplitOptions.RemoveEmptyEntries )[0];
+            }
+
+            if (!Uri.TryCreate( trimmed, UriKind.Absolute, out Uri? uri )
+                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                return;
+            }
+
             // Prefer full-size: strip common WP size suffixes when possible.
             string normalized = Regex.Replace(
                 trimmed,
@@ -1773,16 +2348,43 @@ public sealed class BookLookupService
             }
         }
 
+        void TryAddFromImageObject( JsonElement image )
+        {
+            if (image.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            foreach (string key in new[] { "src", "source_url", "url", "thumbnail", "srcset" })
+            {
+                if (image.TryGetProperty( key, out JsonElement value )
+                    && value.ValueKind == JsonValueKind.String)
+                {
+                    TryAdd( value.GetString() );
+                }
+            }
+        }
+
         if (product.TryGetProperty( "images", out JsonElement images )
             && images.ValueKind == JsonValueKind.Array)
         {
             foreach (JsonElement image in images.EnumerateArray())
             {
-                if (image.TryGetProperty( "src", out JsonElement srcEl )
-                    && srcEl.ValueKind == JsonValueKind.String)
-                {
-                    TryAdd( srcEl.GetString() );
-                }
+                TryAddFromImageObject( image );
+            }
+        }
+
+        if (product.TryGetProperty( "image", out JsonElement singularImage ))
+        {
+            TryAddFromImageObject( singularImage );
+        }
+
+        foreach (string key in new[] { "featured_image", "featuredImage" })
+        {
+            if (product.TryGetProperty( key, out JsonElement featured )
+                && featured.ValueKind == JsonValueKind.String)
+            {
+                TryAdd( featured.GetString() );
             }
         }
 
@@ -1961,257 +2563,6 @@ public sealed class BookLookupService
             || string.Equals( t, "404", StringComparison.Ordinal );
     }
 
-    private async Task<BookLookupCandidateDto?> TryImportUrlViaIndexerAsync(
-        string cleanUrl,
-        CancellationToken cancellationToken )
-    {
-        if (!Uri.TryCreate( cleanUrl, UriKind.Absolute, out Uri? uri ))
-        {
-            return null;
-        }
-
-        string? slug = TryGetProductSlugFromPath( uri.AbsolutePath );
-        if (string.IsNullOrWhiteSpace( slug ) || slug.Length < 6)
-        {
-            return null;
-        }
-
-        string apex = StripWww( uri.Host );
-        string query = $"site:{apex} {slug.Replace( '-', ' ' )}";
-        try
-        {
-            IReadOnlyList<TavilySearchHit> hits = await _tavily.SearchAsync(
-                query,
-                includeDomains: new[] { apex, "www." + apex },
-                ResultsPerSearch,
-                cancellationToken );
-
-            TavilySearchHit? best = hits
-                .OrderByDescending( h =>
-                {
-                    int score = 0;
-                    string key = NormalizeUrlKey( h.Url );
-                    if (key.Contains( slug, StringComparison.OrdinalIgnoreCase ))
-                    {
-                        score += 100;
-                    }
-
-                    if (NormalizeUrlKey( cleanUrl ) == key)
-                    {
-                        score += 50;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace( h.Title ))
-                    {
-                        score += 10;
-                    }
-
-                    return score;
-                } )
-                .FirstOrDefault( h =>
-                    !string.IsNullOrWhiteSpace( h.Title )
-                    && !LooksLikeBotWallTitle( h.Title ) );
-
-            if (best is null)
-            {
-                return null;
-            }
-
-            (string titleOnly, string? author) = SplitAuthorFromTitle( best.Title, null );
-            string title = CleanBookTitle(
-                string.IsNullOrWhiteSpace( titleOnly ) ? best.Title : titleOnly );
-            if (string.IsNullOrWhiteSpace( title ))
-            {
-                return null;
-            }
-
-            _logger.LogInformation(
-                "Book lookup from-url via indexer: {Url} → {Title}",
-                cleanUrl,
-                title );
-            return new BookLookupCandidateDto
-            {
-                Title = title,
-                Author = author,
-                Url = cleanUrl,
-                Source = "manual",
-                Snippet = TruncateSnippet( best.Content ),
-            };
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning( ex, "from-url indexer search failed for {Url}", cleanUrl );
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// When the shop itself is Cloudflare-blocked, Tavily still finds Cyrillic titles
-    /// on Facebook / news that cite the same book (often with the product slug or ISBN).
-    /// </summary>
-    private async Task<BookLookupCandidateDto?> TryImportUrlViaWebMentionsAsync(
-        string cleanUrl,
-        CancellationToken cancellationToken )
-    {
-        if (!Uri.TryCreate( cleanUrl, UriKind.Absolute, out Uri? uri ))
-        {
-            return null;
-        }
-
-        string? slug = TryGetProductSlugFromPath( uri.AbsolutePath );
-        if (string.IsNullOrWhiteSpace( slug ) || slug.Length < 6)
-        {
-            return null;
-        }
-
-        string cyrillicPhrase = BelarusianLacinka.SlugToPhrase( slug );
-        string latinPhrase = slug.Replace( '-', ' ' );
-        string[] queries =
-        {
-            $"{cyrillicPhrase} kamunikat",
-            $"{latinPhrase} kamunikat",
-            cleanUrl,
-        };
-
-        try
-        {
-            foreach (string query in queries)
-            {
-                if (string.IsNullOrWhiteSpace( query ) || query.Length < 8)
-                {
-                    continue;
-                }
-
-                IReadOnlyList<TavilySearchHit> hits = await _tavily.SearchAsync(
-                    query,
-                    includeDomains: null,
-                    ResultsPerSearch,
-                    cancellationToken );
-
-                TavilySearchHit? best = hits
-                    .Where( h =>
-                        !string.IsNullOrWhiteSpace( h.Title )
-                        && !LooksLikeBotWallTitle( h.Title )
-                        && ContainsCyrillic( h.Title ) )
-                    .OrderByDescending( h =>
-                    {
-                        int score = 0;
-                        string blob = $"{h.Title}\n{h.Url}\n{h.Content}";
-                        if (blob.Contains( slug, StringComparison.OrdinalIgnoreCase )
-                            || blob.Contains( "kamunikat", StringComparison.OrdinalIgnoreCase ))
-                        {
-                            score += 50;
-                        }
-
-                        if (SoftTitlePhraseContainedIn( h.Title, cyrillicPhrase )
-                            || SoftTitlePhraseContainedIn( cyrillicPhrase, h.Title ))
-                        {
-                            score += 40;
-                        }
-
-                        if (ContainsCyrillic( h.Title ))
-                        {
-                            score += 20;
-                        }
-
-                        return score;
-                    } )
-                    .FirstOrDefault();
-
-                if (best is null)
-                {
-                    continue;
-                }
-
-                (string titleOnly, string? author) = SplitAuthorFromTitle( best.Title, null );
-                string title = CleanBookTitle(
-                    string.IsNullOrWhiteSpace( titleOnly ) ? best.Title : titleOnly );
-                if (string.IsNullOrWhiteSpace( title ) || !ContainsCyrillic( title ))
-                {
-                    continue;
-                }
-
-                _logger.LogInformation(
-                    "Book lookup from-url via web mentions: {Url} → {Title}",
-                    cleanUrl,
-                    title );
-                return new BookLookupCandidateDto
-                {
-                    Title = title,
-                    Author = author,
-                    Url = cleanUrl,
-                    Source = "manual",
-                    Isbn = ExtractIsbnFromText( $"{best.Title}\n{best.Content}" ),
-                    Snippet = TruncateSnippet( best.Content ),
-                };
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning( ex, "from-url web mentions failed for {Url}", cleanUrl );
-        }
-
-        return null;
-    }
-
-    private static bool ContainsCyrillic( string? text )
-    {
-        if (string.IsNullOrEmpty( text ))
-        {
-            return false;
-        }
-
-        foreach (char c in text)
-        {
-            if (c is (>= '\u0400' and <= '\u04FF'))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private async Task<BookLookupCandidateDto?> TryImportUrlViaExtractAsync(
-        string cleanUrl,
-        CancellationToken cancellationToken )
-    {
-        try
-        {
-            TavilyExtractResult? extracted = await _tavily.ExtractAsync( cleanUrl, cancellationToken );
-            if (extracted is null || string.IsNullOrWhiteSpace( extracted.RawContent ))
-            {
-                return null;
-            }
-
-            string raw = extracted.RawContent;
-            if (LooksLikeBotWallTitle( raw[..Math.Min( raw.Length, 200 )] ))
-            {
-                _logger.LogWarning( "Tavily extract returned bot-wall content for {Url}", cleanUrl );
-                return null;
-            }
-
-            BookLookupCandidateDto? parsed = ParseCatalogPageContent( raw, cleanUrl );
-            if (parsed is null || string.IsNullOrWhiteSpace( parsed.Title ))
-            {
-                return null;
-            }
-
-            _logger.LogInformation(
-                "Book lookup from-url via Tavily extract: {Url} → {Title} / {Author} cover={HasCover}",
-                cleanUrl,
-                parsed.Title,
-                parsed.Author,
-                !string.IsNullOrWhiteSpace( parsed.CoverImageUrl ) );
-            return parsed;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning( ex, "from-url extract failed for {Url}", cleanUrl );
-            return null;
-        }
-    }
-
     /// <summary>
     /// Parse shop / catalog HTML or Tavily markdown/plain into a book candidate.
     /// Handles LiveLib-style labels where the value is on the next line after "Издательство:".
@@ -2275,23 +2626,43 @@ public sealed class BookLookupService
             ?? ExtractMetaContent( raw, "author" ) );
         author = NormalizeAuthorCandidate( author );
 
+        List<string> galleryImageUrls = ExtractCatalogGalleryImageUrls( raw, cleanUrl );
         string? coverImageUrl = PreferRealCoverImageUrl(
+            pageUrl: cleanUrl,
+            galleryImageUrls.Count > 0 ? galleryImageUrls[0] : null,
             ExtractCatalogCoverImageUrl( raw, cleanUrl ),
             DecodeHtml( ExtractMetaContent( raw, "og:image" ) ),
             DecodeHtml( ExtractMetaContent( raw, "twitter:image" ) ),
             DecodeHtml( ExtractMetaContent( raw, "twitter:image:src" ) ) );
+        List<string> additionalImageUrls = FilterAdditionalImageUrls(
+            cleanUrl,
+            coverImageUrl,
+            galleryImageUrls.Count > 1 ? galleryImageUrls.Skip( 1 ).ToList() : null )
+            ?? new List<string>();
 
-        string? metaDescription = DecodeHtml(
-            ExtractMetaContent( raw, "og:description" )
-            ?? ExtractMetaContent( raw, "description" ) );
+        // Prefer og:description only when it is a real blurb. Plain/og meta is often shop chrome
+        // ("Купить в Минске… Доставка…") on Popuri / Bukinistka and similar stores.
+        string? metaDescription = DecodeHtml( ExtractMetaContent( raw, "og:description" ) );
+        if (string.IsNullOrWhiteSpace( metaDescription )
+            || LooksLikeJunkDescription( StripHtmlTags( metaDescription ) ))
+        {
+            metaDescription = DecodeHtml( ExtractMetaContent( raw, "description" ) );
+        }
+
         if (!string.IsNullOrWhiteSpace( metaDescription ))
         {
             metaDescription = StripHtmlTags( metaDescription ).Trim();
         }
 
-        string? bodyDescription = ExtractDescriptionParagraph( plain, title, author )
-            ?? ExtractDescriptionFromHtml( raw );
-        string? description = PreferRicherDescription( metaDescription, bodyDescription );
+        // itemprop / HTML / JSON-LD first — meta is last resort (often buy/shipping promo).
+        string? bodyDescription = PreferRicherDescription(
+            PreferRicherDescription(
+                PreferRicherDescription(
+                    ExtractItempropMetaDescription( raw ),
+                    ExtractDescriptionFromHtml( raw ) ),
+                ExtractJsonLdDescription( raw ) ),
+            ExtractDescriptionParagraph( plain, title, author ) );
+        string? description = PreferRicherDescription( bodyDescription, metaDescription );
         description = CapDescription( description );
 
         // Free-text blob for universal label scraping (any shop / catalog / blog).
@@ -2336,13 +2707,7 @@ public sealed class BookLookupService
             "Месца выдання",
             "Место издания",
             "Miejsce wydania",
-            "Place of publication",
-            "City" );
-        if (string.IsNullOrWhiteSpace( placeRaw ))
-        {
-            placeRaw = BookBibliographicFields.ExtractPlaceFromText( textBlob );
-        }
-
+            "Place of publication" );
         string? ageRaw = ExtractLabeledField(
             textBlob,
             "Возрастные ограничения",
@@ -2364,13 +2729,45 @@ public sealed class BookLookupService
             "Liczba stron" );
         string? coverRaw = ExtractLabeledField(
             textBlob,
+            "Тип обложки",
+            "Тип вокладкі",
+            "Тип вокладкi",
+            "Тип переплёта",
+            "Тип переплета",
+            "Вид обложки",
+            "Вид переплёта",
+            "Вид переплета",
             "Вокладка",
             "Обложка",
             "Переплёт",
             "Переплет",
             "Binding",
+            "Cover type",
             "Cover",
-            "Oprawa" );
+            "Oprawa",
+            "Rodzaj okładki",
+            "Okładka" );
+        string? illustratorRaw = ExtractLabeledField(
+            textBlob,
+            "Аўтар ілюстрацый",
+            "Автор иллюстраций",
+            "Ілюстратар",
+            "Иллюстратор",
+            "Ілюстрацыі",
+            "Иллюстрации",
+            "Illustrator",
+            "Ilustrator",
+            "Мастак",
+            "Художник" );
+        string? translationRaw = ExtractLabeledField(
+            textBlob,
+            "Перакладчык",
+            "Переводчик",
+            "Пераклад",
+            "Перевод",
+            "Translator",
+            "Tłumacz",
+            "Тлумач" );
 
         if (!string.IsNullOrWhiteSpace( placeRaw ))
         {
@@ -2432,6 +2829,7 @@ public sealed class BookLookupService
             Publisher = NullIfWhiteSpace( publisher ),
             Description = NullIfWhiteSpace( description ),
             CoverImageUrl = coverImageUrl,
+            AdditionalImageUrls = additionalImageUrls,
             SalePrice = salePrice,
             CoverType = BookProductCoverType.Normalize( coverRaw ),
             AgeRating = BookAgeRating.NormalizeLabeled( ageRaw )
@@ -2441,9 +2839,14 @@ public sealed class BookLookupService
                 languageRaw,
                 description,
                 cleaned ),
-            PlaceOfPublication = BookBibliographicFields.NormalizePlace( placeRaw )
-                ?? BookBibliographicFields.ExtractPlaceFromText( placeRaw )
-                ?? BookBibliographicFields.ExtractPlaceFromText( textBlob ),
+            Illustrator = BookBibliographicFields.NormalizeIllustrator( illustratorRaw )
+                ?? BookBibliographicFields.ExtractIllustratorFromText( description )
+                ?? BookBibliographicFields.ExtractIllustratorFromText( plain ),
+            Translation = BookBibliographicFields.NormalizeTranslation( translationRaw )
+                ?? BookBibliographicFields.ExtractTranslatorFromText( description )
+                ?? BookBibliographicFields.ExtractTranslatorFromText( plain ),
+            // Labeled place only — never scrape a city from the book blurb.
+            PlaceOfPublication = BookBibliographicFields.NormalizePlace( placeRaw ),
             PageCount = BookBibliographicFields.NormalizePageCount( pagesRaw ),
             Year = BookBibliographicFields.NormalizeYear( yearRaw )
                 ?? BookBibliographicFields.NormalizeYear( description ),
@@ -2664,8 +3067,47 @@ public sealed class BookLookupService
     }
 
     /// <summary>
+    /// Schema.org itemprop description meta (Bitrix/Popuri puts the full blurb here).
+    /// </summary>
+    private static string? ExtractItempropMetaDescription( string raw )
+    {
+        if (string.IsNullOrWhiteSpace( raw ))
+        {
+            return null;
+        }
+
+        string[] patterns =
+        [
+            @"<meta[^>]+itemprop\s*=\s*[""']description[""'][^>]+content\s*=\s*[""'](?<c>[^""']{40,})[""']",
+            @"<meta[^>]+content\s*=\s*[""'](?<c>[^""']{40,})[""'][^>]+itemprop\s*=\s*[""']description[""']",
+        ];
+
+        string? best = null;
+        foreach (string pattern in patterns)
+        {
+            foreach (Match m in Regex.Matches( raw, pattern, RegexOptions.IgnoreCase ))
+            {
+                string chunk = StripHtmlTags( DecodeHtml( m.Groups["c"].Value ) ?? string.Empty );
+                chunk = StripDescriptionChrome( chunk );
+                if (chunk.Length < 40 || LooksLikeJunkDescription( chunk ))
+                {
+                    continue;
+                }
+
+                if (best is null || chunk.Length > best.Length)
+                {
+                    best = chunk;
+                }
+            }
+        }
+
+        return CapDescription( best );
+    }
+
+    /// <summary>
     /// LiveLib / catalog HTML often keeps the full annotation in a dedicated block
     /// while og:description is a short preview ending with "…".
+    /// Shoper (Bukinistka): <product-description> / .product-description__content.
     /// </summary>
     private static string? ExtractDescriptionFromHtml( string raw )
     {
@@ -2676,10 +3118,14 @@ public sealed class BookLookupService
 
         string[] patterns =
         [
-            // LiveLib annotation / about blocks
-            @"<(?:div|section|p)[^>]*(?:class|itemprop)=[""'][^""']*(?:annotation|description|about|item-about|book-description|lenta-card__text)[^""']*[""'][^>]*>(?<c>[\s\S]{80,12000}?)</(?:div|section|p)>",
-            @"<meta[^>]+itemprop=[""']description[""'][^>]+content=[""'](?<c>[^""']{80,})[""']",
-            @"<meta[^>]+content=[""'](?<c>[^""']{80,})[""'][^>]+itemprop=[""']description[""']",
+            // Shoper / Grow: dedicated product description module (before loyalty modals).
+            @"<product-description\b[^>]*>(?<c>[\s\S]{80,20000}?)</product-description>",
+            // class= may span lines (Shoper themes).
+            @"<(?:div|section)[^>]*class\s*=\s*[""'][\s\S]*?product-description__content[\s\S]*?[""'][^>]*>(?<c>[\s\S]{40,20000}?)</(?:div|section)>",
+            // LiveLib / generic annotation blocks.
+            @"<(?:div|section|p)[^>]*(?:class|itemprop)\s*=\s*[""'][\s\S]*?(?:annotation|book-description|item-about|lenta-card__text)[\s\S]*?[""'][^>]*>(?<c>[\s\S]{80,12000}?)</(?:div|section|p)>",
+            @"<meta[^>]+itemprop\s*=\s*[""']description[""'][^>]+content\s*=\s*[""'](?<c>[^""']{40,})[""']",
+            @"<meta[^>]+content\s*=\s*[""'](?<c>[^""']{40,})[""'][^>]+itemprop\s*=\s*[""']description[""']",
         ];
 
         string? best = null;
@@ -2704,6 +3150,79 @@ public sealed class BookLookupService
         return CapDescription( best );
     }
 
+    /// <summary>
+    /// Schema.org JSON-LD Product/Book description (Bukinistka embeds a full blurb).
+    /// </summary>
+    private static string? ExtractJsonLdDescription( string raw )
+    {
+        if (string.IsNullOrWhiteSpace( raw ))
+        {
+            return null;
+        }
+
+        string? best = null;
+        foreach (Match script in Regex.Matches(
+                     raw,
+                     @"<script[^>]+type\s*=\s*[""']application/ld\+json[""'][^>]*>(?<c>[\s\S]*?)</script>",
+                     RegexOptions.IgnoreCase ))
+        {
+            string json = (script.Groups["c"].Value ?? string.Empty).Trim();
+            if (json.Length < 20)
+            {
+                continue;
+            }
+
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse( json );
+                CollectJsonLdDescriptions( doc.RootElement, ref best );
+            }
+            catch (JsonException)
+            {
+                // Some shops emit slightly invalid JSON-LD; ignore.
+            }
+        }
+
+        return CapDescription( best );
+    }
+
+    private static void CollectJsonLdDescriptions( JsonElement el, ref string? best )
+    {
+        switch (el.ValueKind)
+        {
+            case JsonValueKind.Array:
+                foreach (JsonElement child in el.EnumerateArray())
+                {
+                    CollectJsonLdDescriptions( child, ref best );
+                }
+
+                return;
+            case JsonValueKind.Object:
+                if (el.TryGetProperty( "description", out JsonElement desc )
+                    && desc.ValueKind == JsonValueKind.String)
+                {
+                    string chunk = StripDescriptionChrome(
+                        StripHtmlTags( DecodeHtml( desc.GetString() ) ?? string.Empty ) );
+                    if (chunk.Length >= 80
+                        && !LooksLikeJunkDescription( chunk )
+                        && (best is null || chunk.Length > best.Length))
+                    {
+                        best = chunk;
+                    }
+                }
+
+                foreach (JsonProperty prop in el.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                    {
+                        CollectJsonLdDescriptions( prop.Value, ref best );
+                    }
+                }
+
+                return;
+        }
+    }
+
     private static string? PreferRicherDescription( string? a, string? b )
     {
         string? left = SanitizeDescriptionCandidate( a );
@@ -2714,6 +3233,17 @@ public sealed class BookLookupService
         }
 
         if (right is null)
+        {
+            return left;
+        }
+
+        // og:description is often a prefix of the full «Апісанне» without an ellipsis.
+        if (IsDescriptionPrefixOf( left, right ))
+        {
+            return right;
+        }
+
+        if (IsDescriptionPrefixOf( right, left ))
         {
             return left;
         }
@@ -2744,6 +3274,18 @@ public sealed class BookLookupService
         return right.Length > left.Length ? right : left;
     }
 
+    private static bool IsDescriptionPrefixOf( string shorter, string longer )
+    {
+        if (shorter.Length < 24 || longer.Length < shorter.Length + 24)
+        {
+            return false;
+        }
+
+        string a = Regex.Replace( shorter, @"\s+", " " ).Trim().TrimEnd( '.', '…', ' ', '»', '"' );
+        string b = Regex.Replace( longer, @"\s+", " " ).Trim();
+        return b.StartsWith( a, StringComparison.OrdinalIgnoreCase );
+    }
+
     private static string? SanitizeDescriptionCandidate( string? raw )
     {
         if (string.IsNullOrWhiteSpace( raw ) || raw.Trim().Length < 20)
@@ -2769,7 +3311,8 @@ public sealed class BookLookupService
     }
 
     /// <summary>
-    /// Reject Next.js/PageSpeed/script blobs accidentally scraped into "description".
+    /// Reject Next.js/PageSpeed/script blobs and shop chrome (loyalty, shipping promos)
+    /// accidentally scraped into "description".
     /// </summary>
     private static bool LooksLikeJunkDescription( string text )
     {
@@ -2783,6 +3326,43 @@ public sealed class BookLookupService
                 t,
                 @"pagespeed\.|lazyLoadImages|__next_f|\$Sreact|self\.__next|\$RB\s*=|\$RV\s*=|function\s*\(|=>\s*\{|performance\.now\(|webpackJsonp|__NEXT_DATA__|window\.__|document\.cookie|<\/?script\b",
                 RegexOptions.IgnoreCase ))
+        {
+            return true;
+        }
+
+        // Bukinistka / Popuri / shop chrome — loyalty, shipping, buy CTAs, not the book blurb.
+        // No trailing \b after declined forms (магазине / Минске / почтой).
+        if (Regex.IsMatch(
+                t,
+                @"\b(?:балы|бонусн|зніжк|знижк|loyalty|1\s*zł\s*=\s*1\s*pkt|асабіст(?:ым|ы)|личн(?:ом|ый)\s+профил|самавываз|бясплатн\w*\s+дастаўк|бесплатн\w*\s+доставк|дастаўкай\s+па\s+еўропе|доставкой\s+по\s+европ|цана\s+дастаўк|цена\s+доставк|дастаўк\w*\s+распаўсюдж|доставк\w*\s+распространя|доставка\s+почт|пасля\s+дадання\s+новых\s+кніг|после\s+добавления\s+новых\s+книг|цана\s+можа\s+памяняц|цена\s+может\s+изменит|на\s+выбраны\s+варыянт|на\s+выбранный\s+вариант|купить\s+в\s+минск|інтэрнэт[- ]?магазін|интернет[- ]?магазин|unread\s+book|perfect\s+condition|like\s+new|very\s+good\s+condition|good\s+condition|media\s*(?:>|&gt;|›|»)\s*books)",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant ))
+        {
+            return true;
+        }
+
+        // English shop condition / breadcrumb blocks (often the entire "description").
+        // Use [\s\S] so "Category\nMedia > Books" still matches.
+        if (Regex.IsMatch(
+                t,
+                @"^(?:unread|used|new|like\s+new|perfect\s+condition|good\s+condition|very\s+good|\.\s*category)",
+                RegexOptions.IgnoreCase )
+            || Regex.IsMatch(
+                t,
+                @"\bCategory\b[\s\S]{0,80}\b(?:Media|Books)\b",
+                RegexOptions.IgnoreCase )
+            || Regex.IsMatch(
+                t,
+                @"^\s*\.?\s*Category\s*$",
+                RegexOptions.IgnoreCase | RegexOptions.Multiline )
+            || (t.Length < 120
+                && Regex.IsMatch(
+                    t,
+                    @"\b(?:condition|category)\b",
+                    RegexOptions.IgnoreCase )
+                && !Regex.IsMatch(
+                    t,
+                    @"\b(?:кніз|аўтар|паэт|верш|аповесц|раман|novel|poem)\w*\b",
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant )))
         {
             return true;
         }
@@ -2801,12 +3381,13 @@ public sealed class BookLookupService
     private static string StripDescriptionChrome( string text )
     {
         string t = Regex.Replace( text ?? string.Empty, @"\s+", " " ).Trim();
-        // Cut shop chrome / related products that Tavily often appends after the blurb.
+        // Cut shop chrome / related products / buy CTAs often appended after the blurb
+        // (Popuri og:description: «… Купить в Минске в интернет-магазине…»).
         Match cut = Regex.Match(
             t,
-            @"\s*(?:Additional information|You May Also Like|Related products|Related\b|Tags:|ShareTweet|Add to cart|##\s*Additional|##\s*You May|##\s*Related)\b",
+            @"\s*(?:Additional information|You May Also Like|Related products|Related\b|Tags:|ShareTweet|Add to cart|Category\b|Unread book|##\s*Additional|##\s*You May|##\s*Related|Купить\s+в\s+Минск|Купіць\s+ў\s+Мінск|интернет[- ]?магазин|інтэрнэт[- ]?магазін|Доставка\s+почт|Дастаўка\s+пошт|В\s+Минске\s+книгу\s+можно|У\s+Мінску\s+кнігу\s+можна)\b",
             RegexOptions.IgnoreCase );
-        if (cut.Success && cut.Index >= 60)
+        if (cut.Success && cut.Index >= 40)
         {
             t = t[..cut.Index].Trim();
         }
@@ -2837,14 +3418,23 @@ public sealed class BookLookupService
 
     /// <summary>
     /// Prefer real book-cover CDN assets over social cards (LiveLib /opengraph-image).
+    /// Relative paths are resolved against <paramref name="pageUrl"/> when provided.
+    /// Always pass <paramref name="pageUrl"/> first (null if unknown) — a candidates-only
+    /// overload would bind a lone image URL as pageUrl under C# overload resolution.
     /// </summary>
-    private static string? PreferRealCoverImageUrl( params string?[] candidates )
+    private static string? PreferRealCoverImageUrl( string? pageUrl, params string?[] candidates )
     {
         string? fallback = null;
         foreach (string? raw in candidates)
         {
-            string? url = NormalizeAbsoluteImageUrl( raw );
+            string? url = NormalizeAbsoluteImageUrl( raw, pageUrl );
             if (url is null)
+            {
+                continue;
+            }
+
+            // Never accept site logos / favicons as a book cover.
+            if (IsLikelySiteLogoImage( url, attrs: null ))
             {
                 continue;
             }
@@ -2863,9 +3453,19 @@ public sealed class BookLookupService
 
     private static string? ExtractCatalogCoverImageUrl( string raw, string pageUrl )
     {
+        List<string> gallery = ExtractCatalogGalleryImageUrls( raw, pageUrl );
+        return gallery.Count > 0 ? gallery[0] : null;
+    }
+
+    /// <summary>
+    /// Collect likely product/gallery images from HTML (cover first by score).
+    /// </summary>
+    private static List<string> ExtractCatalogGalleryImageUrls( string raw, string pageUrl )
+    {
+        List<string> ordered = new();
         if (string.IsNullOrWhiteSpace( raw ))
         {
-            return null;
+            return ordered;
         }
 
         string? bookId = null;
@@ -2878,8 +3478,27 @@ public sealed class BookLookupService
             bookId = idMatch.Groups["id"].Value;
         }
 
-        string? best = null;
-        int bestScore = -1;
+        List<(string Url, int Score, int Order)> scored = new();
+        HashSet<string> seen = new( StringComparer.OrdinalIgnoreCase );
+        int discoverOrder = 0;
+
+        void Consider( string? candidateUrl, string attrs, int bonus = 0 )
+        {
+            string? abs = PreferRealCoverImageUrl( pageUrl, candidateUrl );
+            if (abs is null || !seen.Add( abs ))
+            {
+                return;
+            }
+
+            int score = ScoreCatalogCoverCandidate( abs, attrs, bookId ) + bonus;
+            if (score < 20)
+            {
+                return;
+            }
+
+            scored.Add( (abs, score, discoverOrder++) );
+        }
+
         foreach (Match img in Regex.Matches(
                      raw,
                      @"<img\b(?<attrs>[^>]*)>",
@@ -2892,21 +3511,104 @@ public sealed class BookLookupService
                 continue;
             }
 
-            string? abs = NormalizeAbsoluteImageUrl( src, pageUrl );
-            if (abs is null || IsSocialCardImageUrl( abs ))
+            Consider( src, attrs );
+        }
+
+        // Lightbox / “view full image” anchors often point at the real full-size cover
+        // (e.g. vesnabooks: silva2-cover-full.png wrapping a smaller preview img).
+        foreach (Match anchor in Regex.Matches(
+                     raw,
+                     @"<a\b(?<attrs>[^>]*)>",
+                     RegexOptions.IgnoreCase ))
+        {
+            string attrs = anchor.Groups["attrs"].Value;
+            Match href = Regex.Match(
+                attrs,
+                @"href\s*=\s*[""'](?<v>[^""']+)[""']",
+                RegexOptions.IgnoreCase );
+            if (!href.Success)
             {
                 continue;
             }
 
-            int score = ScoreCatalogCoverCandidate( abs, attrs, bookId );
-            if (score > bestScore)
+            string hrefVal = href.Groups["v"].Value.Trim();
+            if (!Regex.IsMatch(
+                    hrefVal,
+                    @"\.(jpe?g|png|webp|gif)(\?|#|$)",
+                    RegexOptions.IgnoreCase ))
             {
-                bestScore = score;
-                best = abs;
+                continue;
             }
+
+            Consider( hrefVal, attrs, bonus: 15 );
         }
 
-        return bestScore >= 20 ? best : null;
+        // Schema.org / Shoper: <link itemprop="image" href="/userdata/...png">
+        // Also <link rel="preload" as="image" href="/environment/cache/...productGfx...">
+        foreach (Match link in Regex.Matches(
+                     raw,
+                     @"<link\b(?<attrs>[^>]*)>",
+                     RegexOptions.IgnoreCase ))
+        {
+            string attrs = link.Groups["attrs"].Value;
+            bool itempropImage = Regex.IsMatch(
+                attrs,
+                @"itemprop\s*=\s*[""']image[""']",
+                RegexOptions.IgnoreCase );
+            bool preloadImage = Regex.IsMatch(
+                    attrs,
+                    @"rel\s*=\s*[""'][^""']*preload[^""']*[""']",
+                    RegexOptions.IgnoreCase )
+                && Regex.IsMatch(
+                    attrs,
+                    @"as\s*=\s*[""']image[""']",
+                    RegexOptions.IgnoreCase );
+            if (!itempropImage && !preloadImage)
+            {
+                continue;
+            }
+
+            Match href = Regex.Match(
+                attrs,
+                @"href\s*=\s*[""'](?<v>[^""']+)[""']",
+                RegexOptions.IgnoreCase );
+            if (!href.Success)
+            {
+                continue;
+            }
+
+            Consider(
+                href.Groups["v"].Value.Trim(),
+                attrs,
+                bonus: itempropImage ? 35 : 45 );
+        }
+
+        // Shopify product pages often embed CDN URLs in JSON/script even when <img> is lazy.
+        foreach (Match m in Regex.Matches(
+                     raw,
+                     @"https://cdn\.shopify\.com/[^""'\s<>]+?\.(?:jpe?g|png|webp|gif)(?:\?[^""'\s<>]*)?",
+                     RegexOptions.IgnoreCase ))
+        {
+            Consider( m.Value, attrs: "cdn.shopify.com", bonus: 25 );
+        }
+
+        // Prefer highest-scoring URL per photo; collapse CDN size clones.
+        HashSet<string> canonSeen = new( StringComparer.OrdinalIgnoreCase );
+        List<string> unique = new();
+        foreach ((string Url, int Score, int Order) item in scored
+                     .OrderByDescending( x => x.Score )
+                     .ThenBy( x => x.Order ))
+        {
+            string canon = CanonicalProductImageKey( item.Url );
+            if (string.IsNullOrWhiteSpace( canon ) || !canonSeen.Add( canon ))
+            {
+                continue;
+            }
+
+            unique.Add( item.Url );
+        }
+
+        return unique;
     }
 
     private static string? FirstImgSrc( string attrs )
@@ -2916,6 +3618,9 @@ public sealed class BookLookupService
                      "data-pagespeed-lazy-src",
                      "data-src",
                      "data-original",
+                     "data-big",
+                     "data-big_img",
+                     "data-lazy",
                      "src",
                  })
         {
@@ -2948,18 +3653,84 @@ public sealed class BookLookupService
             score += 80;
         }
 
+        // WooCommerce / Kamunikat covers live under wp-content/uploads.
+        if (low.Contains( "/wp-content/uploads/", StringComparison.Ordinal )
+            || low.Contains( "/uploads/", StringComparison.Ordinal ))
+        {
+            score += 30;
+        }
+
+        // Bitrix / Aspro (Popuri): product gallery under /upload/iblock/…
+        if (low.Contains( "/upload/iblock/", StringComparison.Ordinal )
+            || low.Contains( "/upload/resize_cache/iblock/", StringComparison.Ordinal ))
+        {
+            score += 50;
+        }
+
+        // Shoper / GrowCommerce product galleries (knihauka etc.).
+        if (low.Contains( "/userdata/public/gfx/", StringComparison.Ordinal )
+            || low.Contains( "/environment/cache/images/productgfx", StringComparison.Ordinal )
+            || low.Contains( "productgfx_", StringComparison.Ordinal ))
+        {
+            score += 55;
+        }
+
+        // Filename/path cues beat equally-scored site logos in /uploads/.
+        if (Regex.IsMatch( low, @"/(?:book[-_]?cover|cover[-_]?full|cover[-_]?\d|[-_]cover[-_.])" )
+            || low.Contains( "-cover-", StringComparison.Ordinal )
+            || low.Contains( "_cover_", StringComparison.Ordinal )
+            || low.Contains( "cover.", StringComparison.Ordinal )
+            || low.Contains( "oklad", StringComparison.Ordinal )
+            || low.Contains( "voklad", StringComparison.Ordinal ))
+        {
+            score += 55;
+        }
+
+        if (low.Contains( "cover-full", StringComparison.Ordinal )
+            || low.Contains( "cover_full", StringComparison.Ordinal )
+            || low.Contains( "full-cover", StringComparison.Ordinal )
+            || low.Contains( "fullsize", StringComparison.Ordinal ))
+        {
+            score += 20;
+        }
+
         if (a.Contains( "cover_covermedia", StringComparison.Ordinal )
             || a.Contains( "book-cover", StringComparison.Ordinal )
             || a.Contains( "cover-image", StringComparison.Ordinal )
-            || a.Contains( "product-image", StringComparison.Ordinal ))
+            || a.Contains( "product-image", StringComparison.Ordinal )
+            || a.Contains( "productimg", StringComparison.Ordinal )
+            || a.Contains( "js__open-gallery", StringComparison.Ordinal )
+            || a.Contains( "js__gallery-anchor-image", StringComparison.Ordinal )
+            || a.Contains( "productgallery", StringComparison.Ordinal )
+            || a.Contains( "product-detail-gallery", StringComparison.Ordinal )
+            || a.Contains( "data-gallery-name", StringComparison.Ordinal )
+            || a.Contains( "data-fancybox", StringComparison.Ordinal )
+            || a.Contains( "fancybox", StringComparison.Ordinal )
+            || a.Contains( "popup_link", StringComparison.Ordinal )
+            || a.Contains( "wp-post-image", StringComparison.Ordinal )
+            || a.Contains( "woocommerce-product-gallery", StringComparison.Ordinal )
+            || a.Contains( "attachment-", StringComparison.Ordinal )
+            || a.Contains( "wpdevart_lightbox", StringComparison.Ordinal )
+            || a.Contains( "lightbox", StringComparison.Ordinal ))
         {
             score += 40;
+        }
+
+        // Tiny Bitrix thumbs — keep only if nothing better; prefer full /upload/iblock/.
+        if (Regex.IsMatch( low, @"/resize_cache/iblock/[^/]+/90_90_" ))
+        {
+            score -= 25;
         }
 
         if (!string.IsNullOrWhiteSpace( bookId )
             && low.Contains( "/" + bookId + "/", StringComparison.Ordinal ))
         {
             score += 50;
+        }
+
+        if (IsLikelySiteLogoImage( url, attrs ))
+        {
+            score -= 200;
         }
 
         if (low.Contains( "userpic", StringComparison.Ordinal )
@@ -2977,6 +3748,35 @@ public sealed class BookLookupService
         }
 
         return score;
+    }
+
+    /// <summary>
+    /// Site chrome (header logos, favicons, brand marks) — not a book cover.
+    /// </summary>
+    private static bool IsLikelySiteLogoImage( string url, string? attrs )
+    {
+        string low = url.ToLowerInvariant();
+        string a = (attrs ?? string.Empty).ToLowerInvariant();
+
+        if (a.Contains( "custom-logo", StringComparison.Ordinal )
+            || a.Contains( "site-logo", StringComparison.Ordinal )
+            || a.Contains( "has-logo-image", StringComparison.Ordinal )
+            || a.Contains( "site-branding", StringComparison.Ordinal )
+            || a.Contains( "navbar-brand", StringComparison.Ordinal )
+            || Regex.IsMatch( a, @"\b(?:logo|branding)\b" ))
+        {
+            return true;
+        }
+
+        // Path / filename: cropped-logo_green…, Logo_green_white…, …/logo.png
+        if (Regex.IsMatch(
+                low,
+                @"/(?:cropped-)?logo[-_.]|/logo(?:[-_.][^/]*)?\.(?:jpe?g|png|webp|gif|svg)(?:\?|#|$)|[-_]logo[-_.]|/favicon|/apple-touch-icon|/site-icon" ))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private static bool IsSocialCardImageUrl( string url )
@@ -2998,6 +3798,14 @@ public sealed class BookLookupService
             @"(/boocover/\d+)/(\d+x\d+)/",
             "$1/l/",
             RegexOptions.IgnoreCase );
+
+        // Bitrix resize_cache → original under /upload/iblock/{hash}/{file}.
+        upgraded = Regex.Replace(
+            upgraded,
+            @"/upload/resize_cache/iblock/(?<folder>[^/]+)/\d+_\d+_[a-f0-9]+/(?<file>[^/?#]+)",
+            "/upload/iblock/${folder}/${file}",
+            RegexOptions.IgnoreCase );
+
         return upgraded;
     }
 
@@ -3007,6 +3815,12 @@ public sealed class BookLookupService
         if (string.IsNullOrWhiteSpace( decoded ))
         {
             return null;
+        }
+
+        // Protocol-relative CDN URLs (Shopify, some Shoper themes).
+        if (decoded.StartsWith( "//", StringComparison.Ordinal ))
+        {
+            decoded = "https:" + decoded;
         }
 
         if (Uri.TryCreate( decoded, UriKind.Absolute, out Uri? abs )
@@ -3097,6 +3911,21 @@ public sealed class BookLookupService
         m = Regex.Match(
             text,
             $@"(?im)^\s*(?:{alt})\s*[:：\-–—]\s*\r?\n+\s*(?<v>[^\r\n]{{1,220}})\s*$" );
+        if (m.Success)
+        {
+            string? cleanedColon = CleanLabeledValue( m.Groups["v"].Value, alt );
+            if (cleanedColon is not null)
+            {
+                return cleanedColon;
+            }
+        }
+
+        // Bitrix / Aspro props: label and value on consecutive lines, no colon.
+        // Возрастное ограничение
+        // 6+
+        m = Regex.Match(
+            text,
+            $@"(?im)^\s*(?:{alt})\s*\r?\n+\s*(?<v>[^\r\n]{{1,80}})\s*$" );
         if (!m.Success)
         {
             return null;
@@ -3358,6 +4187,18 @@ public sealed class BookLookupService
             shopSession.Shop,
             shopSession.AccessToken,
             created.ProductId );
+
+        // Storefront locales: EN / RU / PL / UK (best-effort; create still succeeds on failure).
+        await _productTranslations.TryRegisterBookTranslationsAsync(
+            shopSession.Shop,
+            shopSession.AccessToken,
+            created.ProductId,
+            created.Title,
+            descriptionHtml,
+            seo.SeoTitle,
+            seo.SeoDescription,
+            language,
+            cancellationToken );
 
         // Photos: client uploads modal preview bytes via POST books/attach-draft-images.
 
@@ -5787,14 +6628,6 @@ public sealed class BookLookupService
 
         sourceBytes ??= TryDecodeImagePayload( request.CoverImageBase64 );
 
-        if (sourceBytes is null
-            && !string.IsNullOrWhiteSpace( request.SessionId )
-            && _sessions.TryGet( request.SessionId, out BookLookupSessionState session )
-            && session.CoverImageBytes is { Length: > 0 })
-        {
-            sourceBytes = session.CoverImageBytes;
-        }
-
         if (sourceBytes is null)
         {
             string rawCoverUrl = (request.CoverImageUrl ?? string.Empty).Trim();
@@ -5812,7 +6645,15 @@ public sealed class BookLookupService
 
         try
         {
-            byte[] styledPng = _coverStylizer.StyleToSquarePng( sourceBytes );
+            // 1) Vision (gpt-6-luna): tight crop to the book
+            // 2) Image edit (gpt-image-*): shop style — front cover, transparent bg, shadow
+            // 3) Local fit to 1080; skip second shadow when AI already styled
+            byte[] prepared = await TryAiCropCoverToBookAsync( sourceBytes, cancellationToken )
+                ?? sourceBytes;
+            byte[]? aiShop = await TryAiShopStyleCoverAsync( prepared, cancellationToken );
+            byte[] styledPng = aiShop is { Length: > 0 }
+                ? _coverStylizer.StyleToSquarePng( aiShop, addShadow: false )
+                : _coverStylizer.StyleToSquarePng( prepared, addShadow: true );
             BookTempMediaEntry stored = _tempMedia.Put( styledPng, "image/png", sourceTempId );
             // Keep source temp around until attach succeeds — attach must use styled id,
             // but deleting source here races with create that still holds the fetch id.
@@ -5830,196 +6671,399 @@ public sealed class BookLookupService
         }
     }
 
-
-
     /// <summary>
-    /// True when the OCR/query title phrase appears inside the page book title,
-    /// ignoring punctuation/case/ў↔у. Allows the shop title to be longer
-    /// (subtitle, series) OR shorter (cover has extra genre line).
+    /// Ask vision model for the book-cover bounding box (percentages), then crop.
+    /// Returns null when no API key / model refuses / bbox is the full frame.
     /// </summary>
-    private static bool SoftTitlePhraseContainedIn( string? haystackTitle, string? queryTitle )
+    private async Task<byte[]?> TryAiCropCoverToBookAsync(
+        byte[] sourceBytes,
+        CancellationToken cancellationToken )
     {
-        IReadOnlyList<string> needle = SoftTitleWords( queryTitle )
-            .Where( w => w.Length >= 2 )
-            .Select( FoldBeLetters )
-            .Take( 8 )
-            .ToArray();
-        if (needle.Count == 0 || string.IsNullOrWhiteSpace( haystackTitle ))
+        string openAiKey = (_config["OpenAI:ApiKey"] ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace( openAiKey ))
         {
-            return false;
+            return null;
         }
 
-        IReadOnlyList<string> hay = SoftTitleWords( haystackTitle )
-            .Select( FoldBeLetters )
-            .ToArray();
-        if (hay.Count == 0)
+        try
         {
-            return false;
-        }
+            byte[] previewJpeg = _coverStylizer.ResizeMaxWidthJpeg( sourceBytes, maxWidth: 1024 );
+            string dataUrl = ToDataUrl( previewJpeg, "image/jpeg" );
+            string model = ResolveOpenAiVisionModel();
 
-        if (PhraseWordsMatchInOrder( hay, needle ))
-        {
-            return true;
-        }
+            const string systemPrompt =
+                """
+                You locate the book cover for a Kirma.sh catalog photo.
+                Return ONLY JSON: {"x":0-100,"y":0-100,"w":0-100,"h":0-100}
+                x,y = top-left of the cover as % of the full image; w,h = cover size %.
+                Prefer the front cover rectangle facing the camera.
+                Exclude studio backdrop, table, hands, paper, cyclorama margins.
+                If the cover already fills the frame, return {"x":0,"y":0,"w":100,"h":100}.
+                """;
 
-        // Cover OCR often appends genre ("ЗБОРНІК ТУРЭМНЫХ ЭСЭ") that the shop omits —
-        // treat a shorter shop title as a match when its phrase sits inside the OCR title.
-        if (hay.Count >= 2 && hay.Count < needle.Count && PhraseWordsMatchInOrder( needle, hay ))
-        {
-            return true;
-        }
-
-        // Core of the query (first 3–5 content words) inside the shop title.
-        if (needle.Count > 3)
-        {
-            IReadOnlyList<string> core = needle.Take( Math.Min( 5, needle.Count - 1 ) ).ToArray();
-            if (PhraseWordsMatchInOrder( hay, core ))
+            Dictionary<string, object?> payload = new()
             {
-                return true;
-            }
-        }
+                ["model"] = model,
+                ["max_completion_tokens"] = 200,
+                ["response_format"] = new { type = "json_object" },
+                ["messages"] = new object[]
+                {
+                    new { role = "system", content = systemPrompt },
+                    new
+                    {
+                        role = "user",
+                        content = new object[]
+                        {
+                            new
+                            {
+                                type = "text",
+                                text =
+                                    "Find the book cover bounds. JSON only with x,y,w,h percentages.",
+                            },
+                            new
+                            {
+                                type = "image_url",
+                                image_url = new { url = dataUrl, detail = "high" },
+                            },
+                        },
+                    },
+                },
+            };
 
-        // Unordered soft overlap: enough distinctive words regardless of order/subtitle.
-        int distinctive = needle.Count( w => w.Length >= 3 );
-        if (distinctive >= 2)
-        {
-            int need = distinctive <= 3 ? 2 : Math.Max( 2, ( distinctive + 1 ) / 2 );
-            if (CountSoftWordHits( hay, needle ) >= need)
+            // Some gateways reject reasoning_effort / custom temp on vision — omit them.
+            string body = await SendOpenAiChatAsync( openAiKey, payload, cancellationToken );
+            string? content = ExtractOpenAiMessageContent( body );
+            if (string.IsNullOrWhiteSpace( content ))
             {
-                return true;
+                return null;
             }
-        }
 
-        return false;
+            if (!TryParseCoverBoundsPercent(
+                    content,
+                    out double x,
+                    out double y,
+                    out double w,
+                    out double h ))
+            {
+                _logger.LogWarning( "AI cover bbox parse failed: {Content}", TruncateForPrompt( content, 200 ) );
+                return null;
+            }
+
+            // Full-frame → nothing useful to crop.
+            if (x <= 2 && y <= 2 && w >= 96 && h >= 96)
+            {
+                return null;
+            }
+
+            // Tiny / nonsense box.
+            if (w < 12 || h < 12 || w * h < 80)
+            {
+                return null;
+            }
+
+            byte[] cropped = _coverStylizer.CropNormalizedPercent( sourceBytes, x, y, w, h );
+            _logger.LogInformation(
+                "AI cover crop applied x={X:0.#} y={Y:0.#} w={W:0.#} h={H:0.#} model={Model}",
+                x,
+                y,
+                w,
+                h,
+                model );
+            return cropped;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning( ex, "AI cover crop skipped; using heuristic cut-out only." );
+            return null;
+        }
     }
 
-    private static int CountSoftWordHits(
-        IReadOnlyList<string> hayWords,
-        IReadOnlyList<string> needleWords )
+    /// <summary>
+    /// OpenAI Images Edit → Kirma.sh main product photo style.
+    /// Falls back to null so local StyleToSquarePng can still run.
+    /// </summary>
+    private async Task<byte[]?> TryAiShopStyleCoverAsync(
+        byte[] sourceBytes,
+        CancellationToken cancellationToken )
     {
-        int hits = 0;
-        foreach (string needle in needleWords)
+        string openAiKey = (_config["OpenAI:ApiKey"] ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace( openAiKey ))
         {
-            if (needle.Length < 3)
+            return null;
+        }
+
+        // Downscale before edit — cheaper and within image-edit limits.
+        byte[] inputJpeg = _coverStylizer.ResizeMaxWidthJpeg( sourceBytes, maxWidth: 1536 );
+        string model = ResolveOpenAiImageModel();
+        // Image edits need a GPT Image model — luna/terra are chat/vision only.
+        string[] fallbacks =
+        {
+            model,
+            "gpt-image-2.5-sunburst",
+            "gpt-image-1.5",
+            "gpt-image-1-mini",
+        };
+
+        HashSet<string> tried = new( StringComparer.OrdinalIgnoreCase );
+        foreach (string candidate in fallbacks)
+        {
+            string m = (candidate ?? string.Empty).Trim();
+            if (m.Length == 0 || !tried.Add( m ))
             {
                 continue;
             }
 
-            if (hayWords.Any( h => WordsSoftEqual( h, needle ) ))
+            // Skip chat-only ids on the images/edits endpoint.
+            if (!m.Contains( "image", StringComparison.OrdinalIgnoreCase )
+                && !m.Contains( "dall-e", StringComparison.OrdinalIgnoreCase ))
             {
-                hits++;
+                continue;
             }
-        }
 
-        return hits;
-    }
-
-    private static bool PhraseWordsMatchInOrder(
-        IReadOnlyList<string> hay,
-        IReadOnlyList<string> needle )
-    {
-        if (needle.Count == 0 || hay.Count == 0)
-        {
-            return false;
-        }
-
-        string needlePhrase = string.Join( " ", needle );
-        string hayPhrase = string.Join( " ", hay );
-        if (hayPhrase.Contains( needlePhrase, StringComparison.Ordinal ))
-        {
-            return true;
-        }
-
-        int hi = 0;
-        int matched = 0;
-        foreach (string n in needle)
-        {
-            bool found = false;
-            while (hi < hay.Count)
+            try
             {
-                string h = hay[hi++];
-                if (WordsSoftEqual( h, n ))
+                byte[]? png = await SendOpenAiImageEditShopStyleAsync(
+                    openAiKey,
+                    m,
+                    inputJpeg,
+                    cancellationToken );
+                if (png is { Length: > 0 })
                 {
-                    matched++;
-                    found = true;
-                    break;
+                    _logger.LogInformation(
+                        "AI shop-style cover ok model={Model} bytes={Bytes}",
+                        m,
+                        png.Length );
+                    return png;
                 }
             }
-
-            if (!found)
+            catch (Exception ex)
             {
-                break;
+                _logger.LogWarning(
+                    ex,
+                    "AI shop-style cover failed model={Model}; trying next",
+                    m );
             }
         }
 
-        if (needle.Count <= 2)
-        {
-            return matched == needle.Count;
-        }
-
-        int need = needle.Count <= 4 ? needle.Count : needle.Count - 1;
-        return matched >= need;
+        return null;
     }
 
-    private static bool WordsSoftEqual( string a, string b )
+    private async Task<byte[]?> SendOpenAiImageEditShopStyleAsync(
+        string apiKey,
+        string model,
+        byte[] imageJpegBytes,
+        CancellationToken cancellationToken )
     {
-        if (string.Equals( a, b, StringComparison.Ordinal ))
+        const string shopStylePrompt =
+            """
+            Style this as a Kirma.sh main product photo (bookstore catalog hero image).
+
+            HARD REQUIREMENTS:
+            1) SQUARE 1:1 canvas.
+            2) Book FRONT COVER facing the camera straight-on (cover fully readable, no 3/4 angle, no spine-primary, no stack). If the source shows the book lying at an angle, standing, in perspective, or not front-facing — REGENERATE it as a flat front-facing cover view. Preserve the exact cover artwork, title, typography, colors, and illustration; do not invent a different book.
+            3) Remove the background completely — fully transparent PNG. No studio paper, table, hands, props, or solid cyclorama (green/teal/blue/gray/white mat).
+            4) Add a soft realistic drop shadow under the book, like clean ecommerce catalog photos (subtle, natural; not a heavy glow or black box).
+            5) Center the book with modest margins on the square; book should dominate the frame.
+            6) Output PNG with transparency.
+            """;
+
+        HttpClient client = _httpClientFactory.CreateClient( "OpenAI" );
+        using MultipartFormDataContent form = new();
+        form.Add( new StringContent( model ), "model" );
+        form.Add( new StringContent( shopStylePrompt ), "prompt" );
+        form.Add( new StringContent( "transparent" ), "background" );
+        form.Add( new StringContent( "png" ), "output_format" );
+        form.Add( new StringContent( "1024x1024" ), "size" );
+        form.Add( new StringContent( "medium" ), "quality" );
+        form.Add( new StringContent( "1" ), "n" );
+        form.Add( new StringContent( "b64_json" ), "response_format" );
+
+        ByteArrayContent imagePart = new( imageJpegBytes );
+        imagePart.Headers.ContentType = new MediaTypeHeaderValue( "image/jpeg" );
+        form.Add( imagePart, "image", "cover.jpg" );
+
+        using HttpRequestMessage request = new(
+            HttpMethod.Post,
+            "https://api.openai.com/v1/images/edits" );
+        request.Headers.Authorization = new AuthenticationHeaderValue( "Bearer", apiKey );
+        request.Content = form;
+
+        using HttpResponseMessage response = await client.SendAsync( request, cancellationToken );
+        string body = await response.Content.ReadAsStringAsync( cancellationToken );
+        if (!response.IsSuccessStatusCode)
         {
-            return true;
+            throw new InvalidOperationException(
+                $"OpenAI images/edits {(int)response.StatusCode}: {TruncateForPrompt( body, 400 )}" );
         }
 
-        // Short tokens (3 chars): allow one trailing-char drift (эсе/эсэ).
-        if (a.Length < 3 || b.Length < 3)
+        using JsonDocument doc = JsonDocument.Parse( body );
+        if (!doc.RootElement.TryGetProperty( "data", out JsonElement data )
+            || data.ValueKind != JsonValueKind.Array
+            || data.GetArrayLength() == 0)
+        {
+            return null;
+        }
+
+        JsonElement first = data[0];
+        if (first.TryGetProperty( "b64_json", out JsonElement b64 )
+            && b64.ValueKind == JsonValueKind.String)
+        {
+            string? s = b64.GetString();
+            if (!string.IsNullOrWhiteSpace( s ))
+            {
+                return Convert.FromBase64String( s );
+            }
+        }
+
+        // Some responses return a temporary URL instead of b64.
+        if (first.TryGetProperty( "url", out JsonElement urlEl )
+            && urlEl.ValueKind == JsonValueKind.String)
+        {
+            string? url = urlEl.GetString();
+            if (!string.IsNullOrWhiteSpace( url ))
+            {
+                return await TryDownloadCoverBytesAsync( url, cancellationToken );
+            }
+        }
+
+        return null;
+    }
+
+    private string ResolveOpenAiVisionModel()
+    {
+        string vision = (_config["OpenAI:VisionModel"] ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace( vision ))
+        {
+            return vision;
+        }
+
+        // Prefer a multimodal default when VisionModel is unset — text-only gateways often
+        // reject image_url on the catalog Model.
+        string catalog = ResolveOpenAiModel();
+        if (catalog.Contains( "gpt-4o", StringComparison.OrdinalIgnoreCase )
+            || catalog.Contains( "luna", StringComparison.OrdinalIgnoreCase )
+            || catalog.Contains( "vision", StringComparison.OrdinalIgnoreCase )
+            || catalog.Contains( "4.1", StringComparison.OrdinalIgnoreCase )
+            || catalog.Contains( "o4", StringComparison.OrdinalIgnoreCase ))
+        {
+            return catalog;
+        }
+
+        return "gpt-6-luna";
+    }
+
+    private string ResolveOpenAiImageModel()
+    {
+        string image = (_config["OpenAI:ImageModel"] ?? string.Empty).Trim();
+        return string.IsNullOrWhiteSpace( image ) ? "gpt-image-2.5-sunburst" : image;
+    }
+
+    private static bool TryParseCoverBoundsPercent(
+        string jsonOrContent,
+        out double x,
+        out double y,
+        out double w,
+        out double h )
+    {
+        x = y = w = h = 0;
+        string json = jsonOrContent.Trim();
+        int start = json.IndexOf( '{' );
+        int end = json.LastIndexOf( '}' );
+        if (start < 0 || end <= start)
         {
             return false;
         }
 
-        if (a.Length == 3 || b.Length == 3)
+        json = json[start..(end + 1)];
+        try
         {
-            string shorter = a.Length <= b.Length ? a : b;
-            string longer = a.Length <= b.Length ? b : a;
-            return longer.Length <= 4
-                && longer.StartsWith( shorter[..^1], StringComparison.Ordinal );
-        }
+            using JsonDocument doc = JsonDocument.Parse( json );
+            JsonElement root = doc.RootElement;
+            if (!TryReadJsonDouble( root, "x", out x )
+                && !TryReadJsonDouble( root, "left", out x ))
+            {
+                return false;
+            }
 
-        // Slight ending drift: каханне / кахання / каханню
-        string shortW = a.Length <= b.Length ? a : b;
-        string longW = a.Length <= b.Length ? b : a;
-        return longW.StartsWith( shortW[..^1], StringComparison.Ordinal )
-            || (shortW.Length >= 5 && longW.StartsWith( shortW[..^2], StringComparison.Ordinal ));
+            if (!TryReadJsonDouble( root, "y", out y )
+                && !TryReadJsonDouble( root, "top", out y ))
+            {
+                return false;
+            }
+
+            if (TryReadJsonDouble( root, "w", out w )
+                || TryReadJsonDouble( root, "width", out w ))
+            {
+                // ok
+            }
+            else if (TryReadJsonDouble( root, "right", out double right ))
+            {
+                w = right - x;
+            }
+            else
+            {
+                return false;
+            }
+
+            if (TryReadJsonDouble( root, "h", out h )
+                || TryReadJsonDouble( root, "height", out h ))
+            {
+                // ok
+            }
+            else if (TryReadJsonDouble( root, "bottom", out double bottom ))
+            {
+                h = bottom - y;
+            }
+            else
+            {
+                return false;
+            }
+
+            // Normalize 0–1 fractions to percentages.
+            if (x <= 1.5 && y <= 1.5 && w <= 1.5 && h <= 1.5)
+            {
+                x *= 100;
+                y *= 100;
+                w *= 100;
+                h *= 100;
+            }
+
+            x = Math.Clamp( x, 0, 100 );
+            y = Math.Clamp( y, 0, 100 );
+            w = Math.Clamp( w, 0, 100 - x );
+            h = Math.Clamp( h, 0, 100 - y );
+            return w >= 1 && h >= 1;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
-    /// <summary>Shorter title query so Tavily still finds near-matches.</summary>
-    private static string SoftTitleCore( string softTitle, int maxWords )
+    private static bool TryReadJsonDouble( JsonElement root, string name, out double value )
     {
-        if (string.IsNullOrWhiteSpace( softTitle ))
+        value = 0;
+        if (!root.TryGetProperty( name, out JsonElement el ))
         {
-            return string.Empty;
+            return false;
         }
 
-        string[] words = softTitle.Split( ' ', StringSplitOptions.RemoveEmptyEntries );
-        if (words.Length <= maxWords)
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble( out value ))
         {
-            return softTitle;
+            return true;
         }
 
-        return string.Join( " ", words.Take( maxWords ) );
-    }
-
-    private static IReadOnlyList<string> SoftTitleWords( string? title )
-    {
-        if (string.IsNullOrWhiteSpace( title ))
+        if (el.ValueKind == JsonValueKind.String
+            && double.TryParse(
+                el.GetString(),
+                NumberStyles.Float,
+                CultureInfo.InvariantCulture,
+                out value ))
         {
-            return Array.Empty<string>();
+            return true;
         }
 
-        // Strip punctuation/dashes/quotes so "Сны…" ≈ "Сны" and "А-Б" splits cleanly.
-        return NormalizeForMatch( title )
-            .Split( ' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries )
-            .Select( FoldBeLetters )
-            .Where( w => w.Length >= 2 )
-            .Where( w => !IsStopWord( w ) )
-            .ToArray();
+        return false;
     }
 
     /// <summary>
@@ -6055,12 +7099,6 @@ public sealed class BookLookupService
         }
 
         return new string( buffer[..n] );
-    }
-
-    private static bool IsStopWord( string word )
-    {
-        string w = word.Trim().ToLowerInvariant();
-        return w is "і" or "и" or "a" or "the" or "of" or "and" or "або" or "для";
     }
 
     private static string AuthorLastName( string? author )
@@ -6196,6 +7234,7 @@ public sealed class BookLookupService
                 ?? ExtractMetaContent( html, "author" )
                 ?? ExtractRelAuthor( html );
             string? ogImage = PreferRealCoverImageUrl(
+                pageUrl: url,
                 ExtractCatalogCoverImageUrl( html, url ),
                 ExtractMetaContent( html, "og:image" ),
                 ExtractMetaContent( html, "twitter:image" ),
@@ -6687,21 +7726,51 @@ public sealed class BookLookupService
             }
         }
 
-        // Supplier catalogs often use Surname GivenName — flip to GivenName Surname.
-        if (LooksLikeSurname( parts[0] ) && !LooksLikeSurname( parts[1] ))
+        string first = parts[0];
+        string second = parts[1];
+        bool strongSurnameFirst = LooksLikeStrongSurname( first );
+        bool strongSurnameSecond = LooksLikeStrongSurname( second );
+        // Strong surname first (Сабаляўскайце Крысьціна) → GivenName Surname.
+        if (strongSurnameFirst && !strongSurnameSecond)
         {
-            return $"{parts[1]} {parts[0]}";
+            return $"{second} {first}";
         }
 
-        if (LooksLikeGivenName( parts[1] ) && !LooksLikeGivenName( parts[0] ))
+        // Already GivenName StrongSurname — keep.
+        if (strongSurnameSecond && !strongSurnameFirst)
         {
-            return $"{parts[1]} {parts[0]}";
+            return author;
+        }
+
+        bool givenFirst = LooksLikeGivenName( first );
+        bool givenSecond = LooksLikeGivenName( second );
+        bool surnameFirst = LooksLikeSurname( first );
+        bool surnameSecond = LooksLikeSurname( second );
+
+        // Supplier catalogs often use Surname GivenName — flip to GivenName Surname.
+        if (surnameFirst && givenSecond && !givenFirst)
+        {
+            return $"{second} {first}";
+        }
+
+        if (surnameFirst && !surnameSecond && givenSecond)
+        {
+            return $"{second} {first}";
+        }
+
+        if (givenSecond && !givenFirst)
+        {
+            return $"{second} {first}";
         }
 
         return author;
     }
 
-    private static bool LooksLikeSurname( string token )
+    /// <summary>
+    /// Clear surname morphology (incl. Baltic -aitė/-ytė → -айце/-ітэ). Excludes ambiguous -іна
+    /// which is common for feminine given names (Крысьціна, Кацярына).
+    /// </summary>
+    private static bool LooksLikeStrongSurname( string token )
     {
         string t = token.Trim().ToLowerInvariant();
         if (t.Length < 2)
@@ -6723,6 +7792,10 @@ public sealed class BookLookupService
             || t.EndsWith( "скі", StringComparison.Ordinal )
             || t.EndsWith( "ская", StringComparison.Ordinal )
             || t.EndsWith( "цкая", StringComparison.Ordinal )
+            || t.EndsWith( "ckaite", StringComparison.Ordinal )
+            || t.EndsWith( "skaite", StringComparison.Ordinal )
+            || t.EndsWith( "ckaitė", StringComparison.Ordinal )
+            || t.EndsWith( "skaitė", StringComparison.Ordinal )
             || t.EndsWith( "cki", StringComparison.Ordinal )
             || t.EndsWith( "cka", StringComparison.Ordinal )
             || t.EndsWith( "ska", StringComparison.Ordinal )
@@ -6737,9 +7810,16 @@ public sealed class BookLookupService
             || t.EndsWith( "ёва", StringComparison.Ordinal )
             // Багданава, Купалава — беларускія жаночыя на -ава
             || t.EndsWith( "ава", StringComparison.Ordinal )
-            || t.EndsWith( "ина", StringComparison.Ordinal )
-            || t.EndsWith( "іна", StringComparison.Ordinal )
-            || t.EndsWith( "ына", StringComparison.Ordinal )
+            // Lithuanian feminine surnames in be/ru transliteration: Сабаляўскайце, …ітэ
+            || t.EndsWith( "айце", StringComparison.Ordinal )
+            || t.EndsWith( "айте", StringComparison.Ordinal )
+            || t.EndsWith( "айтэ", StringComparison.Ordinal )
+            || t.EndsWith( "іце", StringComparison.Ordinal )
+            || t.EndsWith( "ите", StringComparison.Ordinal )
+            || t.EndsWith( "ітэ", StringComparison.Ordinal )
+            || t.EndsWith( "итэ", StringComparison.Ordinal )
+            || t.EndsWith( "утэ", StringComparison.Ordinal )
+            || t.EndsWith( "уте", StringComparison.Ordinal )
             || t.EndsWith( "ук", StringComparison.Ordinal )
             || t.EndsWith( "юк", StringComparison.Ordinal )
             || t.EndsWith( "як", StringComparison.Ordinal )
@@ -6749,7 +7829,26 @@ public sealed class BookLookupService
             || t.EndsWith( "ык", StringComparison.Ordinal );
     }
 
-    /// <summary>Heuristic for given names (Анэта, Мікалай) vs surnames.</summary>
+    private static bool LooksLikeSurname( string token )
+    {
+        if (LooksLikeStrongSurname( token ))
+        {
+            return true;
+        }
+
+        string t = token.Trim().ToLowerInvariant();
+        if (t.Length < 4)
+        {
+            return false;
+        }
+
+        // Ambiguous: Ільіна (surname) vs Крысьціна (given). Prefer surname only for shorter stems.
+        return t.EndsWith( "ина", StringComparison.Ordinal )
+            || t.EndsWith( "іна", StringComparison.Ordinal )
+            || t.EndsWith( "ына", StringComparison.Ordinal );
+    }
+
+    /// <summary>Heuristic for given names (Анэта, Крысьціна, Мікалай) vs surnames.</summary>
     private static bool LooksLikeGivenName( string token )
     {
         string t = token.Trim().ToLowerInvariant();
@@ -6758,16 +7857,20 @@ public sealed class BookLookupService
             return false;
         }
 
-        if (LooksLikeSurname( t ))
+        // Strong surnames win over soft endings.
+        if (LooksLikeStrongSurname( t ))
         {
             return false;
         }
 
-        // Feminine / soft endings common for given names.
+        // Feminine / soft endings common for given names (incl. Крысьціна / Кацярына).
         if (t.EndsWith( "а", StringComparison.Ordinal )
             || t.EndsWith( "я", StringComparison.Ordinal )
             || t.EndsWith( "ія", StringComparison.Ordinal )
-            || t.EndsWith( "ия", StringComparison.Ordinal ))
+            || t.EndsWith( "ия", StringComparison.Ordinal )
+            || t.EndsWith( "іна", StringComparison.Ordinal )
+            || t.EndsWith( "ина", StringComparison.Ordinal )
+            || t.EndsWith( "ына", StringComparison.Ordinal ))
         {
             return true;
         }
@@ -7145,8 +8248,8 @@ public sealed class BookLookupService
 
     private string ResolveOpenAiModel()
     {
-        string model = (_config["OpenAI:Model"] ?? "gpt-5.6-terra").Trim();
-        return string.IsNullOrWhiteSpace( model ) ? "gpt-5.6-terra" : model;
+        string model = (_config["OpenAI:Model"] ?? "gpt-6-luna").Trim();
+        return string.IsNullOrWhiteSpace( model ) ? "gpt-6-luna" : model;
     }
 
     private string ResolveTextModel()
@@ -7233,56 +8336,6 @@ public sealed class BookLookupService
         }
 
         return string.IsNullOrWhiteSpace( uri.Host ) ? null : uri.Host;
-    }
-
-    /// <summary>
-    /// Hosts for Tavily include_domains: apex + www variant, www stripped for matching.
-    /// </summary>
-
-    private static string StripWww( string host )
-    {
-        string h = host.Trim().ToLowerInvariant();
-        return h.StartsWith( "www.", StringComparison.Ordinal )
-            ? h["www.".Length..]
-            : h;
-    }
-
-    private static bool IsSupplierHost( string url, IReadOnlyList<string> domains )
-    {
-        if (string.IsNullOrWhiteSpace( url ) || domains.Count == 0)
-        {
-            return false;
-        }
-
-        if (!Uri.TryCreate( url, UriKind.Absolute, out Uri? uri )
-            || string.IsNullOrWhiteSpace( uri.Host ))
-        {
-            return false;
-        }
-
-        string hitHost = StripWww( uri.Host );
-        foreach (string domain in domains)
-        {
-            string d = StripWww( domain );
-            if (hitHost.Equals( d, StringComparison.OrdinalIgnoreCase )
-                || hitHost.EndsWith( "." + d, StringComparison.OrdinalIgnoreCase ))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static string NormalizeUrlKey( string url )
-    {
-        if (!Uri.TryCreate( url, UriKind.Absolute, out Uri? uri ))
-        {
-            return url.Trim().ToLowerInvariant();
-        }
-
-        string path = uri.AbsolutePath.TrimEnd( '/' );
-        return $"{uri.Host.ToLowerInvariant()}{path.ToLowerInvariant()}";
     }
 
     private static bool TryGetMessageContent( string body, out string? content )

@@ -9,6 +9,7 @@ namespace backend.Data
         : base( options ) { }
 
         public DbSet<Product> Products { get; set; } = default!;
+        public DbSet<ProductVatRate> ProductVatRates { get; set; } = default!;
         public DbSet<Supplier> Suppliers { get; set; } = default!;
         public DbSet<Supply> Supplies { get; set; } = default!;
         public DbSet<SupplyProduct> SupplyProducts { get; set; } = default!;
@@ -42,10 +43,29 @@ namespace backend.Data
         public DbSet<Kirmash> Kirmashes { get; set; } = default!;
         public DbSet<KirmashLine> KirmashLines { get; set; } = default!;
         public DbSet<KirmashPriceTag> KirmashPriceTags { get; set; } = default!;
+        public DbSet<ConsignmentSeller> ConsignmentSellers { get; set; } = default!;
+        public DbSet<ConsignmentTransfer> ConsignmentTransfers { get; set; } = default!;
+        public DbSet<ConsignmentTransferLine> ConsignmentTransferLines { get; set; } = default!;
+        public DbSet<ConsignmentInvoice> ConsignmentInvoices { get; set; } = default!;
+        public DbSet<ConsignmentInvoiceLine> ConsignmentInvoiceLines { get; set; } = default!;
 
         protected override void OnModelCreating( ModelBuilder modelBuilder )
         {
             base.OnModelCreating( modelBuilder );
+
+            modelBuilder.Entity<ProductVatRate>( entity =>
+            {
+                entity.Property( x => x.ShopifyProductId )
+                    .IsRequired()
+                    .HasMaxLength( 64 );
+                entity.Property( x => x.VatRatePercent )
+                    .HasPrecision( 5, 2 )
+                    .HasDefaultValue( 23m );
+                entity.Property( x => x.UpdatedAtUtc )
+                    .IsRequired();
+                entity.HasIndex( x => x.ShopifyProductId )
+                    .IsUnique();
+            } );
 
             modelBuilder.Entity<SupplyProduct>( entity =>
             {
@@ -60,6 +80,14 @@ namespace backend.Data
                 entity.Property( sp => sp.ShopifyVariantId )
                     .IsRequired()
                     .HasMaxLength( 64 )
+                    .HasDefaultValue( string.Empty );
+                entity.Property( sp => sp.ProductTitle )
+                    .IsRequired()
+                    .HasMaxLength( 512 )
+                    .HasDefaultValue( string.Empty );
+                entity.Property( sp => sp.ProductAuthor )
+                    .IsRequired()
+                    .HasMaxLength( 256 )
                     .HasDefaultValue( string.Empty );
                 entity.Property( sp => sp.Quantity )
                     .IsRequired();
@@ -261,6 +289,8 @@ namespace backend.Data
                     .HasMaxLength( 128 );
                 entity.Property( r => r.InvoiceData )
                     .HasColumnType( "bytea" );
+                entity.Property( r => r.Comment )
+                    .HasMaxLength( 1024 );
             } );
 
             modelBuilder.Entity<VatReportRowItem>( entity =>
@@ -568,7 +598,8 @@ namespace backend.Data
                         x.ShopifyVariantId,
                         x.OfferId
                     } )
-                    .IsUnique();
+                    .IsUnique()
+                    .HasFilter( "\"IsCancelled\" = FALSE" );
                 entity.HasIndex( x => x.SoldAtUtc );
             } );
 
@@ -611,6 +642,9 @@ namespace backend.Data
                     .HasMaxLength( 1024 );
                 entity.Property( x => x.MovementDate )
                     .IsRequired();
+                entity.Property( x => x.IncludeInExpenses )
+                    .IsRequired()
+                    .HasDefaultValue( true );
                 entity.Property( x => x.CreatedAtUtc )
                     .IsRequired();
                 entity.Property( x => x.UpdatedAtUtc )
@@ -721,6 +755,83 @@ namespace backend.Data
                 entity.Property( x => x.CheckoutUrl ).IsRequired().HasMaxLength( 2048 );
                 entity.HasIndex( x => x.KirmashId );
                 entity.HasIndex( x => x.KirmashLineId );
+            } );
+
+            modelBuilder.Entity<ConsignmentSeller>( entity =>
+            {
+                entity.ToTable( "ConsignmentSellers" );
+                entity.Property( x => x.CompanyName ).IsRequired().HasMaxLength( 256 );
+                entity.Property( x => x.Nip ).IsRequired().HasMaxLength( 64 );
+                entity.Property( x => x.CountryCode ).IsRequired().HasMaxLength( 8 );
+                entity.Property( x => x.Address ).IsRequired().HasMaxLength( 512 );
+                entity.Property( x => x.City ).IsRequired().HasMaxLength( 128 );
+                entity.Property( x => x.PostalCode ).IsRequired().HasMaxLength( 32 );
+                entity.Property( x => x.Email ).HasMaxLength( 256 );
+                entity.Property( x => x.Phone ).HasMaxLength( 64 );
+                entity.Property( x => x.CreatedAtUtc ).IsRequired();
+                entity.Property( x => x.UpdatedAtUtc ).IsRequired();
+                entity.HasIndex( x => x.CompanyName );
+            } );
+
+            modelBuilder.Entity<ConsignmentTransfer>( entity =>
+            {
+                entity.ToTable( "ConsignmentTransfers" );
+                entity.HasOne( x => x.Seller )
+                    .WithMany( x => x.Transfers )
+                    .HasForeignKey( x => x.SellerId )
+                    .OnDelete( DeleteBehavior.Restrict );
+                entity.Property( x => x.Note ).HasMaxLength( 2000 );
+                entity.Property( x => x.TransferredAtUtc ).IsRequired();
+                entity.Property( x => x.CreatedAtUtc ).IsRequired();
+                entity.HasIndex( x => x.SellerId );
+                entity.HasIndex( x => x.TransferredAtUtc );
+            } );
+
+            modelBuilder.Entity<ConsignmentTransferLine>( entity =>
+            {
+                entity.ToTable( "ConsignmentTransferLines" );
+                entity.HasOne( x => x.Transfer )
+                    .WithMany( x => x.Lines )
+                    .HasForeignKey( x => x.TransferId )
+                    .OnDelete( DeleteBehavior.Cascade );
+                entity.Property( x => x.ShopifyProductId ).IsRequired().HasMaxLength( 64 );
+                entity.Property( x => x.ShopifyVariantId ).IsRequired().HasMaxLength( 64 ).HasDefaultValue( string.Empty );
+                entity.Property( x => x.ProductName ).IsRequired().HasMaxLength( 512 );
+                entity.Property( x => x.UnitPrice ).HasColumnType( "numeric(12,2)" );
+                entity.HasIndex( x => x.TransferId );
+                entity.HasIndex( x => x.ShopifyProductId );
+            } );
+
+            modelBuilder.Entity<ConsignmentInvoice>( entity =>
+            {
+                entity.ToTable( "ConsignmentInvoices" );
+                entity.HasOne( x => x.Seller )
+                    .WithMany( x => x.Invoices )
+                    .HasForeignKey( x => x.SellerId )
+                    .OnDelete( DeleteBehavior.Restrict );
+                entity.Property( x => x.InvoiceNumber ).IsRequired().HasMaxLength( 128 );
+                entity.Property( x => x.ShopifyOrderId ).HasMaxLength( 128 );
+                entity.Property( x => x.InvoiceDateUtc ).IsRequired();
+                entity.Property( x => x.CreatedAtUtc ).IsRequired();
+                entity.HasIndex( x => x.SellerId );
+                entity.HasIndex( x => x.VatReportId );
+            } );
+
+            modelBuilder.Entity<ConsignmentInvoiceLine>( entity =>
+            {
+                entity.ToTable( "ConsignmentInvoiceLines" );
+                entity.HasOne( x => x.Invoice )
+                    .WithMany( x => x.Lines )
+                    .HasForeignKey( x => x.InvoiceId )
+                    .OnDelete( DeleteBehavior.Cascade );
+                entity.HasOne( x => x.TransferLine )
+                    .WithMany( x => x.InvoiceLines )
+                    .HasForeignKey( x => x.TransferLineId )
+                    .OnDelete( DeleteBehavior.Restrict );
+                entity.Property( x => x.UnitPrice ).HasColumnType( "numeric(12,2)" );
+                entity.Property( x => x.VatRatePercent ).HasColumnType( "numeric(7,2)" );
+                entity.HasIndex( x => x.InvoiceId );
+                entity.HasIndex( x => x.TransferLineId );
             } );
         }
     }

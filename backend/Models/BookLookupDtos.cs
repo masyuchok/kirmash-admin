@@ -114,13 +114,18 @@ public sealed class BookCreateFromLookupResultDto
 
 public sealed class BookLookupFromUrlRequest
 {
-    public string? SessionId { get; set; }
+    public string Url { get; set; } = string.Empty;
+}
+
+public sealed class BookPageImagesDto
+{
+    public string? CoverImageUrl { get; set; }
+    public List<string> AdditionalImageUrls { get; set; } = new();
     public string Url { get; set; } = string.Empty;
 }
 
 public sealed class BookStyleCoverRequest
 {
-    public string? SessionId { get; set; }
     public string? CoverImageUrl { get; set; }
     /// <summary>Optional raw base64 or data-URL when the browser can fetch the image but the server cannot.</summary>
     public string? CoverImageBase64 { get; set; }

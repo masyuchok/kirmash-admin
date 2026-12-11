@@ -7,6 +7,7 @@ import {
 export type SupplyProductSavePayload = {
   shopifyProductId: string;
   shopifyVariantId?: string;
+  productTitle?: string;
   quantity: number;
   supplierPrice: number;
   vatRatePercent: number;
@@ -20,6 +21,7 @@ export type SaveSupplyPayload = {
   supplyId?: number;
   supplierId: number;
   date: string;
+  note?: string;
   products: SupplyProductSavePayload[];
 };
 

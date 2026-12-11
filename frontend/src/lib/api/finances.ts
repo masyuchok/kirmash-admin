@@ -29,6 +29,7 @@ export type FinanceMovement = {
   recurringExpenseId: number | null;
   isVatAutoPayment: boolean;
   isVatAmountLocked: boolean;
+  includeInExpenses: boolean;
 };
 
 export type FinanceRecurringExpense = {
@@ -113,6 +114,9 @@ function mapMovement(row: Record<string, unknown>): FinanceMovement {
     ),
     isVatAmountLocked: Boolean(
       pick(row, 'isVatAmountLocked', 'IsVatAmountLocked')
+    ),
+    includeInExpenses: Boolean(
+      pick(row, 'includeInExpenses', 'IncludeInExpenses') ?? true
     ),
   };
 }
@@ -284,6 +288,7 @@ export type FinanceMovementPayload = {
   amount: number;
   description: string;
   movementDate: string;
+  includeInExpenses?: boolean;
 };
 
 export async function createFinanceMovement(

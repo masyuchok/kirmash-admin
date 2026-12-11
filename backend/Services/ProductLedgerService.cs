@@ -84,6 +84,10 @@ public class ProductLedgerService
                 .ToList();
 
             await AssignLegacySaleVariantsGloballyAsync( allLines, variantContext );
+            // Same as product history / per-product sold: drop fully refunded / removed order lines
+            // so inventory "sold" and "unpaid" match after return + resale.
+            await ApplyShopifyRefundAdjustmentsAsync( allLines, variantContext );
+            DeduplicateShopifyOrderSaleLines( allLines );
 
             foreach (ProductLedgerSaleLine line in allLines)
             {

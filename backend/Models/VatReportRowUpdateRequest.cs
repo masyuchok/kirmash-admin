@@ -7,5 +7,6 @@ namespace backend.Models
         public decimal VatAmount { get; set; }
         public decimal NetAmount { get; set; }
         public decimal? ShippingGrossAmount { get; set; }
+        public string? OrderNumber { get; set; }
     }
 }

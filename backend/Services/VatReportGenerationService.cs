@@ -585,7 +585,7 @@ public class VatReportGenerationService
                 } )
                 .ToListAsync();
 
-            return rows
+            Dictionary<string, decimal> rates = rows
                 .GroupBy(
                     x => ShopifyIds.NormalizeGid( x.ProductId, "gid://shopify/Product/" ).Trim(),
                     StringComparer.OrdinalIgnoreCase
@@ -600,6 +600,22 @@ public class VatReportGenerationService
                         .First().VatRate,
                     StringComparer.OrdinalIgnoreCase
                 );
+
+            List<ProductVatRate> overrides = await _db.ProductVatRates
+                .AsNoTracking()
+                .ToListAsync();
+            foreach (ProductVatRate row in overrides)
+            {
+                string productId = ShopifyIds.NormalizeGid( row.ShopifyProductId, "gid://shopify/Product/" ).Trim();
+                if (string.IsNullOrWhiteSpace( productId ))
+                {
+                    continue;
+                }
+
+                rates[productId] = row.VatRatePercent == 5m ? 5m : 23m;
+            }
+
+            return rates;
         }
 
     private static readonly TimeSpan GeneratedRowsCacheLifetime = TimeSpan.FromMinutes( 15 );

@@ -144,7 +144,8 @@ public class VatReportMutationService
             decimal grossAmount,
             decimal vatAmount,
             decimal netAmount,
-            decimal? shippingGrossAmount = null
+            decimal? shippingGrossAmount = null,
+            string? orderNumber = null
         )
         {
             await _locks.EnsurePeriodUnlockedByRowIdAsync( rowId );
@@ -179,6 +180,17 @@ public class VatReportMutationService
                 row.ShippingGrossAmount = VatReportHelpers.Round2( shippingGrossAmount.Value );
                 decimal rate = row.VatRatePercent / 100m;
                 row.ShippingNetAmount = VatReportHelpers.Round2( row.ShippingGrossAmount / (1m + rate) );
+            }
+
+            if (orderNumber is not null)
+            {
+                string newBase = orderNumber.Trim();
+                if (string.IsNullOrWhiteSpace( newBase ))
+                {
+                    throw new InvalidOperationException( "Нумар заказа не можа быць пустым." );
+                }
+
+                row.OrderNumber = RebuildEncodedOrderNumber( row.OrderNumber, newBase );
             }
 
             int reportId = row.VatReportId;
@@ -442,6 +454,14 @@ public class VatReportMutationService
                 return;
             }
 
+            string? comment = string.IsNullOrWhiteSpace( request.Comment )
+                ? null
+                : request.Comment.Trim();
+            if (comment is { Length: > 1024 })
+            {
+                comment = comment[..1024];
+            }
+
             VatReportRow row = new()
             {
                 VatReportId = report.Id,
@@ -454,6 +474,7 @@ public class VatReportMutationService
                 NetAmount = VatReportHelpers.Round2( request.NetAmount ),
                 ShippingGrossAmount = 0m,
                 ShippingNetAmount = 0m,
+                Comment = comment,
                 Items = new List<VatReportRowItem>()
             };
 
@@ -461,6 +482,12 @@ public class VatReportMutationService
                 (request.Items ?? [])
                 .Where( item => !string.IsNullOrWhiteSpace( item.ShopifyProductId ) && item.Quantity > 0 )
                 .ToList();
+
+            if (customItems.Count == 0 && string.IsNullOrWhiteSpace( comment ))
+            {
+                throw new InvalidOperationException(
+                    "Для заказа без тавараў укажыце заметку." );
+            }
 
             if (customItems.Count > 0)
             {
@@ -675,6 +702,159 @@ public class VatReportMutationService
         return row;
     }
 
+    /// <summary>
+    /// Manual foreign VAT row(s) without Shopify/Odoo stock effects (consignment invoice after transfer).
+    /// Returns the first created row id and the shared ShopifyOrderId.
+    /// </summary>
+    public async Task<(VatReport Report, VatReportRow FirstRow, string ShopifyOrderId, decimal GrossAmount)> AddForeignManualRowWithoutStockEffectsAsync(
+        int periodYear,
+        int periodMonth,
+        string orderNumber,
+        DateTime orderDateUtc,
+        string deliveryName,
+        string deliveryAddress,
+        string countryCode,
+        IReadOnlyList<VatReportForeignRowItemCreateRequest> items,
+        string shopifyOrderIdPrefix = "manual-consign-" )
+    {
+        await _locks.EnsurePeriodUnlockedAsync( periodYear, periodMonth );
+
+        if (string.IsNullOrWhiteSpace( orderNumber ))
+        {
+            throw new InvalidOperationException( "Нумар фактуры абавязковы." );
+        }
+
+        if (orderDateUtc == default)
+        {
+            throw new InvalidOperationException( "Дата фактуры абавязковая." );
+        }
+
+        string name = (deliveryName ?? string.Empty).Trim();
+        string address = (deliveryAddress ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace( name ))
+        {
+            throw new InvalidOperationException( "Увядзіце імя / назву пакупніка." );
+        }
+
+        if (string.IsNullOrWhiteSpace( address ))
+        {
+            throw new InvalidOperationException( "Увядзіце адрас пакупніка." );
+        }
+
+        List<VatReportForeignRowItemCreateRequest> customItems = items
+            .Where( item => !string.IsNullOrWhiteSpace( item.ShopifyProductId ) && item.Quantity > 0 )
+            .ToList();
+        if (customItems.Count == 0)
+        {
+            throw new InvalidOperationException( "Дадайце хаця б адзін тавар." );
+        }
+
+        foreach (VatReportForeignRowItemCreateRequest item in customItems)
+        {
+            if (item.UnitPrice < 0m)
+            {
+                throw new InvalidOperationException( "Цана тавара не можа быць адмоўнай." );
+            }
+        }
+
+        VatReport foreignReport = await ResolveOrCreateForeignReportAsync( periodYear, periodMonth );
+        await _locks.EnsurePeriodUnlockedByReportIdAsync( foreignReport.Id );
+
+        string country = (countryCode ?? string.Empty).Trim().ToUpperInvariant();
+        string encodedOrderNumber = VatReportHelpers.EncodeOrderNumberWithContact(
+            orderNumber.Trim(),
+            name,
+            address,
+            country );
+        string prefix = string.IsNullOrWhiteSpace( shopifyOrderIdPrefix )
+            ? "manual-consign-"
+            : shopifyOrderIdPrefix.Trim();
+        if (!prefix.StartsWith( "manual-", StringComparison.OrdinalIgnoreCase ))
+        {
+            prefix = "manual-" + prefix;
+        }
+
+        string shopifyOrderId = $"{prefix}{Guid.NewGuid():N}";
+        DateTime dateUtc = DateTime.SpecifyKind( orderDateUtc, DateTimeKind.Utc );
+        bool isEuDestination = IsEuCountryCode( country );
+        Dictionary<string, decimal> supplyVatRates = await GetSupplyVatRatesAsync();
+
+        Dictionary<decimal, decimal> grossByRate = new();
+        Dictionary<decimal, List<VatReportRowItem>> itemsByRate = new();
+
+        foreach (VatReportForeignRowItemCreateRequest item in customItems)
+        {
+            decimal lineGross = VatReportHelpers.Round2( item.UnitPrice * item.Quantity );
+            if (lineGross <= 0m)
+            {
+                continue;
+            }
+
+            string productId = ShopifyIds.NormalizeProductId( item.ShopifyProductId.Trim() );
+            string variantId = string.IsNullOrWhiteSpace( item.ShopifyVariantId )
+                ? string.Empty
+                : ShopifyIds.NormalizeVariantId( item.ShopifyVariantId.Trim() );
+            string variantTitle = string.IsNullOrWhiteSpace( item.VariantTitle )
+                ? VatReportHelpers.ExtractVariantTitleFromProductLineTitle( item.ProductTitle )
+                : item.VariantTitle.Trim();
+            (decimal classifiedRate, string classifiedReason) = ResolveVatRateForReportItem( productId, supplyVatRates );
+            decimal assignedRate = !isEuDestination ? 0m : classifiedRate;
+            string reason = !isEuDestination
+                ? "non-eu-destination"
+                : (string.IsNullOrWhiteSpace( classifiedReason ) ? "consignment-invoice" : classifiedReason);
+
+            if (!grossByRate.ContainsKey( assignedRate ))
+            {
+                grossByRate[assignedRate] = 0m;
+            }
+
+            if (!itemsByRate.ContainsKey( assignedRate ))
+            {
+                itemsByRate[assignedRate] = new List<VatReportRowItem>();
+            }
+
+            grossByRate[assignedRate] += lineGross;
+            itemsByRate[assignedRate].Add( new VatReportRowItem
+            {
+                ShopifyProductId = productId,
+                ShopifyVariantId = variantId,
+                VariantTitle = variantTitle,
+                ProductTitle = string.IsNullOrWhiteSpace( item.ProductTitle ) ? productId : item.ProductTitle.Trim(),
+                ProductType = (item.ProductType ?? string.Empty).Trim(),
+                Quantity = item.Quantity,
+                UnitPrice = VatReportHelpers.Round2( item.UnitPrice ),
+                GrossAmount = lineGross,
+                AssignedVatRatePercent = assignedRate,
+                AssignmentReason = reason
+            } );
+        }
+
+        decimal totalGross = grossByRate.Values.Sum();
+        if (totalGross <= 0m)
+        {
+            throw new InvalidOperationException( "Сума фактуры павінна быць больш за 0." );
+        }
+
+        List<VatReportRow> createdRows = new();
+        foreach ((decimal rate, decimal goodsGross) in grossByRate.OrderBy( x => x.Key ))
+        {
+            createdRows.Add( BuildManualForeignRow(
+                foreignReport.Id,
+                shopifyOrderId,
+                encodedOrderNumber,
+                dateUtc,
+                rate,
+                goodsGross,
+                shippingGross: 0m,
+                itemsByRate[rate] ) );
+        }
+
+        _db.VatReportRows.AddRange( createdRows );
+        await _db.SaveChangesAsync();
+        await RecalculateReportTotalsAsync( foreignReport.Id );
+        return (foreignReport, createdRows[0], shopifyOrderId, totalGross);
+    }
+
     public async Task DeleteRowAsync( int rowId )
         {
             await _locks.EnsurePeriodUnlockedByRowIdAsync( rowId );
@@ -799,10 +979,23 @@ public class VatReportMutationService
             }
         }
 
+        string? orderNumberOverride = null;
+        if (request.OrderNumber is not null)
+        {
+            string newBase = request.OrderNumber.Trim();
+            if (string.IsNullOrWhiteSpace( newBase ))
+            {
+                throw new InvalidOperationException( "Нумар заказа не можа быць пустым." );
+            }
+
+            orderNumberOverride = newBase;
+            row.OrderNumber = RebuildEncodedOrderNumber( row.OrderNumber, newBase );
+        }
+
         string reportType = (row.VatReport.Type ?? string.Empty).Trim();
         if (string.Equals( reportType, VatReportType.Foreign, StringComparison.OrdinalIgnoreCase ))
         {
-            await ReplaceManualForeignOrderItemsAsync( row, items );
+            await ReplaceManualForeignOrderItemsAsync( row, items, orderNumberOverride );
             return;
         }
 
@@ -814,6 +1007,22 @@ public class VatReportMutationService
         string id = (row.ShopifyOrderId ?? string.Empty).Trim();
         return id.Length == 0
             || id.StartsWith( "manual-", StringComparison.OrdinalIgnoreCase );
+    }
+
+    private static string RebuildEncodedOrderNumber( string? existingEncoded, string newOrderNumberBase )
+    {
+        (
+            _,
+            string deliveryName,
+            string deliveryAddress,
+            string countryCode
+        ) = VatReportHelpers.ParseOrderNumberAndContact( existingEncoded ?? string.Empty );
+
+        return VatReportHelpers.EncodeOrderNumberWithContact(
+            newOrderNumberBase.Trim(),
+            deliveryName,
+            deliveryAddress,
+            countryCode );
     }
 
     private async Task ReplaceManualPolandRowItemsAsync(
@@ -909,7 +1118,8 @@ public class VatReportMutationService
 
     private async Task ReplaceManualForeignOrderItemsAsync(
         VatReportRow anchorRow,
-        List<VatReportForeignRowItemCreateRequest> items )
+        List<VatReportForeignRowItemCreateRequest> items,
+        string? orderNumberOverride = null )
     {
         if (items.Count == 0)
         {
@@ -944,7 +1154,11 @@ public class VatReportMutationService
             string countryCode
         ) = VatReportHelpers.ParseOrderNumberAndContact( anchorRow.OrderNumber );
 
-        if (string.IsNullOrWhiteSpace( orderNumber ))
+        if (!string.IsNullOrWhiteSpace( orderNumberOverride ))
+        {
+            orderNumber = orderNumberOverride.Trim();
+        }
+        else if (string.IsNullOrWhiteSpace( orderNumber ))
         {
             orderNumber = (anchorRow.OrderNumber ?? string.Empty).Trim();
         }
@@ -1853,11 +2067,6 @@ public class VatReportMutationService
 
     private async Task<ResolvedExpensePayload> ResolveExpensePayloadAsync( VatReportExpenseCreateRequest request )
     {
-        if (request.GrossAmount < 0m || request.VatAmount < 0m || request.NetAmount < 0m)
-        {
-            throw new InvalidOperationException( "Сумы не могуць быць адмоўнымі." );
-        }
-
         await ExpenseInvoiceTypeSeeder.EnsureDefaultAsync( _db );
         ExpenseInvoiceType? invoiceType = await _db.ExpenseInvoiceTypes
             .FirstOrDefaultAsync( x => x.Id == request.ExpenseInvoiceTypeId );
@@ -1870,6 +2079,13 @@ public class VatReportMutationService
             invoiceType.Name,
             ExpenseInvoiceTypeSeeder.SupplierPaymentDefaultName,
             StringComparison.Ordinal );
+
+        // Supplier payments stay non-negative; other types (e.g. corrections) may be negative.
+        if (isSupplierPayment
+            && (request.GrossAmount < 0m || request.VatAmount < 0m || request.NetAmount < 0m))
+        {
+            throw new InvalidOperationException( "Сумы не могуць быць адмоўнымі." );
+        }
 
         decimal gross;
         decimal vat;
@@ -1953,7 +2169,7 @@ public class VatReportMutationService
             gross = VatReportHelpers.Round2( request.GrossAmount );
             vat = VatReportHelpers.Round2( request.VatAmount );
             net = VatReportHelpers.Round2( request.NetAmount );
-            if (gross <= 0m && vat <= 0m && net <= 0m)
+            if (gross == 0m && vat == 0m && net == 0m)
             {
                 throw new InvalidOperationException( "Увядзіце хаця б адну суму." );
             }
@@ -2083,7 +2299,7 @@ public class VatReportMutationService
             } )
             .ToListAsync();
 
-        return rows
+        Dictionary<string, decimal> rates = rows
             .GroupBy(
                 x => ShopifyIds.NormalizeGid( x.ProductId, "gid://shopify/Product/" ).Trim(),
                 StringComparer.OrdinalIgnoreCase
@@ -2098,6 +2314,22 @@ public class VatReportMutationService
                     .First().VatRate,
                 StringComparer.OrdinalIgnoreCase
             );
+
+        List<ProductVatRate> overrides = await _db.ProductVatRates
+            .AsNoTracking()
+            .ToListAsync();
+        foreach (ProductVatRate row in overrides)
+        {
+            string productId = ShopifyIds.NormalizeGid( row.ShopifyProductId, "gid://shopify/Product/" ).Trim();
+            if (string.IsNullOrWhiteSpace( productId ))
+            {
+                continue;
+            }
+
+            rates[productId] = row.VatRatePercent == 5m ? 5m : 23m;
+        }
+
+        return rates;
     }
 
     private static (decimal rate, string reason) ResolveVatRateForReportItem(

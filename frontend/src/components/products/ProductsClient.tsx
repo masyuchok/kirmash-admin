@@ -17,6 +17,7 @@ import {
   fetchProductHistory,
   fetchProductsWithSuppliers,
   syncUnsyncedProductRow,
+  updateProductVatRate,
 } from '@/lib/api/products';
 import { getRowOverpaidQuantity } from '@/lib/products/overpaid';
 import type { ProductWithSuppliers } from '@/types/product';
@@ -103,6 +104,9 @@ export default function ProductsClient() {
   const [proposeRow, setProposeRow] = useState<ProductTableRow | null>(null);
   const [proposeSubmitting, setProposeSubmitting] = useState(false);
   const [proposeError, setProposeError] = useState<string | null>(null);
+  const [savingVatProductId, setSavingVatProductId] = useState<string | null>(
+    null
+  );
   const supplierTriggerRef = useRef<HTMLButtonElement | null>(null);
   const typeTriggerRef = useRef<HTMLButtonElement | null>(null);
   const supplierMenuRef = useRef<HTMLDivElement | null>(null);
@@ -155,6 +159,7 @@ export default function ProductsClient() {
         for (const variant of row.variants) {
           const name = variant.variantName.trim();
           if (!name || isDefaultVariantTitle(name)) continue;
+          const variantImage = variant.imageUrl?.trim() || null;
           expanded.push({
             ...baseRow,
             isVariantChild: true,
@@ -162,6 +167,7 @@ export default function ProductsClient() {
             shopifyVariantId: variant.variantId,
             quantityInStock: variant.quantityInStock,
             shopifyQuantityInStock: variant.quantityInStock,
+            mainImageUrl: variantImage || baseRow.mainImageUrl,
             rowKey: `${baseRow.rowKey}::variant::${variant.variantId || name}`,
           });
         }
@@ -518,6 +524,37 @@ export default function ProductsClient() {
     }
   };
 
+  const handleVatRateChange = async (
+    row: ProductTableRow,
+    nextRate: 5 | 23
+  ) => {
+    if (row.isVariantChild) return;
+    if (row.vatRatePercent === nextRate) return;
+    setSavingVatProductId(row.shopifyProductId);
+    setError(null);
+    setSuccess(null);
+    try {
+      const saved = await updateProductVatRate({
+        shopifyProductId: row.shopifyProductId,
+        vatRatePercent: nextRate,
+      });
+      setRows((prev) =>
+        prev.map((item) =>
+          item.shopifyProductId === row.shopifyProductId
+            ? { ...item, vatRatePercent: saved }
+            : item
+        )
+      );
+      setSuccess(`VAT для «${row.productName}» абноўлены: ${saved}%.`);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Не ўдалося захаваць стаўку VAT'
+      );
+    } finally {
+      setSavingVatProductId(null);
+    }
+  };
+
   const toggleCollapsed = (productId: string) => {
     setCollapsedProducts((prev) => ({
       ...prev,
@@ -593,12 +630,23 @@ export default function ProductsClient() {
     setProposeError(null);
   };
 
+  const resolveProposeVariantId = (row: ProductTableRow): string => {
+    const explicit = row.shopifyVariantId.trim();
+    if (explicit) return explicit;
+    // Parent row hides Default Title variants — still send Shopify's primary variant.
+    const first = row.variants
+      .find((v) => v.variantId.trim())
+      ?.variantId.trim();
+    return first || '';
+  };
+
   const openPropose = async (row: ProductTableRow) => {
     if (row.quantityInStock <= 0) return;
     const productLabel = row.isVariantChild
       ? `${row.productName} · ${row.variantName}`
       : row.productName;
-    setProposeRow(row);
+    const variantId = resolveProposeVariantId(row);
+    setProposeRow({ ...row, shopifyVariantId: variantId });
     setProposeDraft({
       productLabel,
       quantity: row.quantityInStock,
@@ -609,7 +657,7 @@ export default function ProductsClient() {
     try {
       const eligibility = await fetchKirmaProposeEligibility(
         row.shopifyProductId,
-        row.shopifyVariantId || undefined
+        variantId || undefined
       );
       if (!eligibility.canPropose) {
         // Soft warning only — still allow sending another offer.
@@ -787,6 +835,9 @@ export default function ProductsClient() {
                   </th>
                   <th className="whitespace-nowrap px-6 py-3.5 text-right">
                     У Shopify
+                  </th>
+                  <th className="whitespace-nowrap px-6 py-3.5 text-right">
+                    VAT %
                   </th>
                   <th className="whitespace-nowrap px-6 py-3.5">
                     <div className="inline-flex items-center gap-1">
@@ -966,6 +1017,29 @@ export default function ProductsClient() {
                       </td>
                       <td className="whitespace-nowrap px-6 py-3.5 text-right tabular-nums text-gray-700">
                         {row.shopifyQuantityInStock}
+                      </td>
+                      <td className="whitespace-nowrap px-6 py-3.5 text-right">
+                        {row.isVariantChild ? (
+                          <span className="text-gray-400">—</span>
+                        ) : (
+                          <select
+                            value={row.vatRatePercent === 5 ? 5 : 23}
+                            disabled={
+                              savingVatProductId === row.shopifyProductId
+                            }
+                            onChange={(e) => {
+                              const value =
+                                Number(e.target.value) === 5 ? 5 : 23;
+                              void handleVatRateChange(row, value);
+                            }}
+                            className="rounded-md border border-gray-200 bg-white px-2 py-1 text-sm text-gray-700 tabular-nums focus-visible:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20 disabled:opacity-50"
+                            aria-label={`Стаўка VAT для ${row.productName}`}
+                            title="Стаўка VAT прадукту"
+                          >
+                            <option value={5}>5%</option>
+                            <option value={23}>23%</option>
+                          </select>
+                        )}
                       </td>
                       <td className="px-6 py-3.5 text-gray-700">
                         {row.supplierName}

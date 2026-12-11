@@ -102,6 +102,7 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
             .Where( x =>
                 x.Status == KirmaBukinistkaOfferStatuses.Accepted
                 && x.SyncOnSale
+                && !x.IsAssignment
                 && x.OdooProductId != null
                 && x.OdooProductId > 0 )
             .OrderBy( x => x.CreatedAtUtc )
@@ -145,8 +146,8 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
             .Select( g => new { OfferId = g.Key, Qty = g.Sum( x => x.Quantity ) } )
             .ToDictionaryAsync( x => x.OfferId, x => x.Qty, cancellationToken );
 
-        // shopifyProductId -> FIFO remaining offer buckets
-        Dictionary<string, Queue<OfferBucket>> remainingByProduct =
+        // shopifyProductId|variantId -> FIFO remaining offer buckets (variant-strict).
+        Dictionary<string, Queue<OfferBucket>> remainingByLine =
             new( StringComparer.OrdinalIgnoreCase );
         foreach (KirmaBukinistkaOffer offer in syncOffers)
         {
@@ -163,22 +164,23 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
                 continue;
             }
 
-            string productKey = offer.ShopifyProductId.Trim();
+            string productKey = ShopifyIds.NormalizeProductId( offer.ShopifyProductId ?? string.Empty );
             if (string.IsNullOrWhiteSpace( productKey ))
             {
                 continue;
             }
 
-            if (!remainingByProduct.TryGetValue( productKey, out Queue<OfferBucket>? queue ))
+            string lineKey = BuildLineKey( productKey, offer.ShopifyVariantId );
+            if (!remainingByLine.TryGetValue( lineKey, out Queue<OfferBucket>? queue ))
             {
                 queue = new Queue<OfferBucket>();
-                remainingByProduct[productKey] = queue;
+                remainingByLine[lineKey] = queue;
             }
 
             queue.Enqueue( new OfferBucket( offer, remaining ) );
         }
 
-        if (remainingByProduct.Count == 0 && !hasPendingKirmaToBuk)
+        if (remainingByLine.Count == 0 && !hasPendingKirmaToBuk)
         {
             state.LastSyncedAtUtc = now;
             await _db.SaveChangesAsync( cancellationToken );
@@ -212,8 +214,7 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
         foreach (ShopifyOrderDto order in orders.OrderBy( x => x.CreatedAtUtc ))
         {
             List<(string ProductId, string VariantId, int Quantity)> saleLines = new();
-            Dictionary<string, int> qtyByProduct = new( StringComparer.OrdinalIgnoreCase );
-            Dictionary<string, string> variantByProduct = new( StringComparer.OrdinalIgnoreCase );
+            Dictionary<string, int> qtyByLine = new( StringComparer.OrdinalIgnoreCase );
             foreach (ShopifyLineItemDto item in order.Items)
             {
                 if (item.Quantity <= 0)
@@ -227,15 +228,10 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
                     continue;
                 }
 
-                string variantId = string.IsNullOrWhiteSpace( item.ShopifyVariantId )
-                    ? string.Empty
-                    : ShopifyIds.NormalizeVariantId( item.ShopifyVariantId.Trim() );
+                string variantId = NormalizeVariantId( item.ShopifyVariantId );
                 saleLines.Add( (productId, variantId, item.Quantity) );
-                qtyByProduct[productId] = qtyByProduct.GetValueOrDefault( productId ) + item.Quantity;
-                if (!variantByProduct.ContainsKey( productId ) && !string.IsNullOrWhiteSpace( variantId ))
-                {
-                    variantByProduct[productId] = variantId;
-                }
+                string lineKey = BuildLineKey( productId, variantId );
+                qtyByLine[lineKey] = qtyByLine.GetValueOrDefault( lineKey ) + item.Quantity;
             }
 
             if (saleLines.Count > 0)
@@ -248,17 +244,22 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
             }
 
             if (alreadyProcessedOrderIds.Contains( order.OrderId )
-                || remainingByProduct.Count == 0)
+                || remainingByLine.Count == 0)
             {
                 continue;
             }
 
             List<(OfferBucket Bucket, int Take, string ProductId, string VariantId)> allocations = new();
 
-            foreach ((string productId, int soldQty) in qtyByProduct)
+            foreach ((string lineKey, int soldQty) in qtyByLine)
             {
-                if (!remainingByProduct.TryGetValue( productId, out Queue<OfferBucket>? queue )
+                if (!remainingByLine.TryGetValue( lineKey, out Queue<OfferBucket>? queue )
                     || queue.Count == 0)
+                {
+                    continue;
+                }
+
+                if (!TrySplitLineKey( lineKey, out string productId, out string saleVariantId ))
                 {
                     continue;
                 }
@@ -274,10 +275,10 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
                         continue;
                     }
 
-                    string variantId = (bucket.Offer.ShopifyVariantId ?? string.Empty).Trim();
+                    string variantId = NormalizeVariantId( bucket.Offer.ShopifyVariantId );
                     if (string.IsNullOrWhiteSpace( variantId ))
                     {
-                        variantId = variantByProduct.GetValueOrDefault( productId ) ?? string.Empty;
+                        variantId = saleVariantId;
                     }
 
                     allocations.Add( (bucket, take, productId, variantId) );
@@ -348,12 +349,18 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
                 throw;
             }
 
+            await RemoveCancelledDeliverySyncConflictsAsync(
+                order.OrderId,
+                allocations,
+                cancellationToken );
+
+            string orderNumber = note.Length <= 64 ? note : note[..64];
             foreach ((OfferBucket bucket, int take, string productId, string variantId) in allocations)
             {
                 _db.KirmaBukinistkaShopifyDeliverySyncs.Add( new KirmaBukinistkaShopifyDeliverySync
                 {
                     ShopifyOrderId = order.OrderId,
-                    ShopifyOrderNumber = note,
+                    ShopifyOrderNumber = orderNumber,
                     ShopifyProductId = productId,
                     ShopifyVariantId = variantId,
                     OfferId = bucket.Offer.Id,
@@ -410,16 +417,20 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
     }
 
     /// <summary>
+    /// <summary>
     /// Manual VAT-report sale (cash / foreign / etc.) → one Odoo Wydanie for SyncOnSale remaining qty.
     /// No-op when nothing SyncOnSale remains. Throws if SyncOnSale remains but Odoo is misconfigured.
     /// Idempotent per <paramref name="syncOrderId"/>.
+    /// When <paramref name="onlyDirection"/> is set, only offers of that direction are matched
+    /// (e.g. Buk→Kirma for consignment «наша продажа»).
     /// </summary>
     public async Task CreateForManualSaleOrderAsync(
         string syncOrderId,
         string note,
         DateTime soldAtUtc,
         IReadOnlyList<(string ProductId, string VariantId, int Quantity)> lines,
-        CancellationToken cancellationToken = default )
+        CancellationToken cancellationToken = default,
+        string? onlyDirection = null )
     {
         string orderId = (syncOrderId ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace( orderId ) || lines.Count == 0)
@@ -443,8 +454,7 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
             return;
         }
 
-        Dictionary<string, int> qtyByProduct = new( StringComparer.OrdinalIgnoreCase );
-        Dictionary<string, string> variantByProduct = new( StringComparer.OrdinalIgnoreCase );
+        Dictionary<string, int> qtyByLine = new( StringComparer.OrdinalIgnoreCase );
         foreach ((string rawProductId, string rawVariantId, int quantity) in lines)
         {
             if (quantity <= 0)
@@ -458,34 +468,68 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
                 continue;
             }
 
-            qtyByProduct[productId] = qtyByProduct.GetValueOrDefault( productId ) + quantity;
-            if (!variantByProduct.ContainsKey( productId ))
-            {
-                variantByProduct[productId] = string.IsNullOrWhiteSpace( rawVariantId )
-                    ? string.Empty
-                    : ShopifyIds.NormalizeVariantId( rawVariantId ).Trim();
-            }
+            string variantId = NormalizeVariantId( rawVariantId );
+            string lineKey = BuildLineKey( productId, variantId );
+            qtyByLine[lineKey] = qtyByLine.GetValueOrDefault( lineKey ) + quantity;
         }
 
-        if (qtyByProduct.Count == 0)
+        if (qtyByLine.Count == 0)
         {
             return;
         }
 
-        List<string> productIds = qtyByProduct.Keys.ToList();
-        List<KirmaBukinistkaOffer> syncOffers = await _db.KirmaBukinistkaOffers
+        HashSet<string> productIds = qtyByLine.Keys
+            .Select( key => TrySplitLineKey( key, out string productId, out _ ) ? productId : string.Empty )
+            .Where( id => !string.IsNullOrWhiteSpace( id ) )
+            .ToHashSet( StringComparer.OrdinalIgnoreCase );
+
+        string? directionFilter = string.IsNullOrWhiteSpace( onlyDirection )
+            ? null
+            : onlyDirection.Trim();
+
+        // Load by status/flags first, then match Shopify IDs in-memory with NormalizeProductId.
+        // SQL Contains(x.ShopifyProductId) misses when offer stored a GID / spaced id.
+        List<KirmaBukinistkaOffer> syncOfferCandidates = await _db.KirmaBukinistkaOffers
             .Where( x =>
                 x.Status == KirmaBukinistkaOfferStatuses.Accepted
                 && x.SyncOnSale
+                && !x.IsAssignment
                 && x.OdooProductId != null
-                && x.OdooProductId > 0
-                && productIds.Contains( x.ShopifyProductId ) )
+                && x.OdooProductId > 0 )
             .OrderBy( x => x.CreatedAtUtc )
             .ThenBy( x => x.Id )
             .ToListAsync( cancellationToken );
 
+        List<KirmaBukinistkaOffer> syncOffers = syncOfferCandidates
+            .Where( x =>
+            {
+                if (directionFilter is not null
+                    && !string.Equals(
+                        x.Direction,
+                        directionFilter,
+                        StringComparison.OrdinalIgnoreCase ))
+                {
+                    return false;
+                }
+
+                string productKey = ShopifyIds.NormalizeProductId( x.ShopifyProductId ?? string.Empty );
+                if (string.IsNullOrWhiteSpace( productKey ) || !productIds.Contains( productKey ))
+                {
+                    return false;
+                }
+
+                // Variant-strict: only offers whose product+variant appear in the sale lines.
+                string lineKey = BuildLineKey( productKey, x.ShopifyVariantId );
+                return qtyByLine.ContainsKey( lineKey );
+            } )
+            .ToList();
+
         if (syncOffers.Count == 0)
         {
+            _logger.LogInformation(
+                "No SyncOnSale Wydanie for {OrderId}: no matching accepted offers for lines [{Lines}]",
+                orderId,
+                string.Join( ", ", qtyByLine.Keys ) );
             return;
         }
 
@@ -508,31 +552,83 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
             .Select( g => new { OfferId = g.Key, Qty = g.Sum( x => x.Quantity ) } )
             .ToDictionaryAsync( x => x.OfferId, x => x.Qty, cancellationToken );
 
-        Dictionary<string, Queue<OfferBucket>> remainingByProduct =
+        bool isManualOrCash = orderId.StartsWith( CashSaleOrderIdPrefix, StringComparison.OrdinalIgnoreCase )
+            || orderId.StartsWith( "manual-", StringComparison.OrdinalIgnoreCase )
+            || orderId.StartsWith( "foreign-", StringComparison.OrdinalIgnoreCase )
+            || orderId.StartsWith( "report-", StringComparison.OrdinalIgnoreCase )
+            || orderId.StartsWith( "consign-", StringComparison.OrdinalIgnoreCase );
+
+        Dictionary<string, Queue<OfferBucket>> remainingByLine =
             new( StringComparer.OrdinalIgnoreCase );
         foreach (KirmaBukinistkaOffer offer in syncOffers)
         {
-            int used =
-                alreadySyncedByOffer.GetValueOrDefault( offer.Id )
-                + posSoldByOffer.GetValueOrDefault( offer.Id );
-            int remaining = offer.Quantity - used;
-            if (remaining <= 0)
+            string productKey = ShopifyIds.NormalizeProductId( offer.ShopifyProductId ?? string.Empty );
+            if (string.IsNullOrWhiteSpace( productKey ))
             {
                 continue;
             }
 
-            string productKey = offer.ShopifyProductId.Trim();
-            if (!remainingByProduct.TryGetValue( productKey, out Queue<OfferBucket>? queue ))
+            string lineKey = BuildLineKey( productKey, offer.ShopifyVariantId );
+            int used =
+                alreadySyncedByOffer.GetValueOrDefault( offer.Id )
+                + posSoldByOffer.GetValueOrDefault( offer.Id );
+            int remaining = offer.Quantity - used;
+
+            // Cash/manual: always Wydanie for this sale qty against the SyncOnSale offer.
+            // Offer "remaining" can be 0 (old Wydanie/POS) while Odoo still has stock —
+            // skipping then leaves Buk Odoo wrong. Idempotency is per cash-/manual- order id.
+            int allocateQty;
+            if (isManualOrCash)
             {
-                queue = new Queue<OfferBucket>();
-                remainingByProduct[productKey] = queue;
+                if (!qtyByLine.TryGetValue( lineKey, out int soldQty ) || soldQty <= 0)
+                {
+                    continue;
+                }
+
+                allocateQty = soldQty;
+                if (remaining <= 0)
+                {
+                    _logger.LogWarning(
+                        "Cash/manual SyncOnSale Wydanie for {OrderId}: offer #{OfferId} remaining={Remaining}, "
+                        + "forcing allocate {Qty} (OdooProductId={OdooProductId}, line={LineKey}).",
+                        orderId,
+                        offer.Id,
+                        remaining,
+                        soldQty,
+                        offer.OdooProductId,
+                        lineKey );
+                }
+            }
+            else if (remaining > 0)
+            {
+                allocateQty = remaining;
+            }
+            else
+            {
+                continue;
             }
 
-            queue.Enqueue( new OfferBucket( offer, remaining ) );
+            if (!remainingByLine.TryGetValue( lineKey, out Queue<OfferBucket>? queue ))
+            {
+                queue = new Queue<OfferBucket>();
+                remainingByLine[lineKey] = queue;
+            }
+
+            // For cash/manual only one bucket per product+variant (sold qty); avoid double-counting offers.
+            if (isManualOrCash && queue.Count > 0)
+            {
+                continue;
+            }
+
+            queue.Enqueue( new OfferBucket( offer, allocateQty ) );
         }
 
-        if (remainingByProduct.Count == 0)
+        if (remainingByLine.Count == 0)
         {
+            _logger.LogInformation(
+                "No SyncOnSale Wydanie for {OrderId}: nothing to allocate for lines [{Lines}]",
+                orderId,
+                string.Join( ", ", qtyByLine.Keys ) );
             return;
         }
 
@@ -548,15 +644,19 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
         }
 
         List<(OfferBucket Bucket, int Take, string ProductId, string VariantId)> allocations = new();
-        foreach ((string productId, int soldQty) in qtyByProduct)
+        foreach ((string lineKey, int soldQty) in qtyByLine)
         {
-            if (!remainingByProduct.TryGetValue( productId, out Queue<OfferBucket>? queue )
+            if (!remainingByLine.TryGetValue( lineKey, out Queue<OfferBucket>? queue )
                 || queue.Count == 0)
             {
                 continue;
             }
 
-            string variantId = variantByProduct.GetValueOrDefault( productId ) ?? string.Empty;
+            if (!TrySplitLineKey( lineKey, out string productId, out string saleVariantId ))
+            {
+                continue;
+            }
+
             int toAllocate = soldQty;
             while (toAllocate > 0 && queue.Count > 0)
             {
@@ -568,12 +668,12 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
                     continue;
                 }
 
-                string offerVariant = (bucket.Offer.ShopifyVariantId ?? string.Empty).Trim();
+                string offerVariant = NormalizeVariantId( bucket.Offer.ShopifyVariantId );
                 allocations.Add( (
                     bucket,
                     take,
                     productId,
-                    string.IsNullOrWhiteSpace( offerVariant ) ? variantId : offerVariant) );
+                    string.IsNullOrWhiteSpace( offerVariant ) ? saleVariantId : offerVariant) );
                 bucket.Remaining -= take;
                 toAllocate -= take;
                 if (bucket.Remaining <= 0)
@@ -585,6 +685,9 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
 
         if (allocations.Count == 0)
         {
+            _logger.LogWarning(
+                "SyncOnSale Wydanie for {OrderId}: buckets exist but allocations empty.",
+                orderId );
             return;
         }
 
@@ -641,12 +744,15 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
             throw;
         }
 
+        await RemoveCancelledDeliverySyncConflictsAsync( orderId, allocations, cancellationToken );
+
+        string orderNumber = pickingNote.Length <= 64 ? pickingNote : pickingNote[..64];
         foreach ((OfferBucket bucket, int take, string productId, string variantId) in allocations)
         {
             _db.KirmaBukinistkaShopifyDeliverySyncs.Add( new KirmaBukinistkaShopifyDeliverySync
             {
                 ShopifyOrderId = orderId,
-                ShopifyOrderNumber = pickingNote,
+                ShopifyOrderNumber = orderNumber,
                 ShopifyProductId = productId,
                 ShopifyVariantId = variantId,
                 OfferId = bucket.Offer.Id,
@@ -660,6 +766,38 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
         }
 
         await _db.SaveChangesAsync( cancellationToken );
+    }
+
+    private async Task RemoveCancelledDeliverySyncConflictsAsync(
+        string orderId,
+        IReadOnlyList<(OfferBucket Bucket, int Take, string ProductId, string VariantId)> allocations,
+        CancellationToken cancellationToken )
+    {
+        if (allocations.Count == 0)
+        {
+            return;
+        }
+
+        HashSet<(string ProductId, string VariantId, int OfferId)> allocationKeys = allocations
+            .Select( a => (
+                a.ProductId,
+                a.VariantId,
+                a.Bucket.Offer.Id ) )
+            .ToHashSet();
+        List<KirmaBukinistkaShopifyDeliverySync> cancelledConflicts =
+            await _db.KirmaBukinistkaShopifyDeliverySyncs
+                .Where( x => x.ShopifyOrderId == orderId && x.IsCancelled )
+                .ToListAsync( cancellationToken );
+        List<KirmaBukinistkaShopifyDeliverySync> conflictsToRemove = cancelledConflicts
+            .Where( x => allocationKeys.Contains( (
+                x.ShopifyProductId,
+                x.ShopifyVariantId,
+                x.OfferId ) ) )
+            .ToList();
+        if (conflictsToRemove.Count > 0)
+        {
+            _db.KirmaBukinistkaShopifyDeliverySyncs.RemoveRange( conflictsToRemove );
+        }
     }
 
     public Task CancelForCashSaleAsync(
@@ -862,6 +1000,38 @@ public sealed class BukinistkaShopifyOdooDeliverySyncService
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Composite Shopify line key so SyncOnSale allocates per product+variant, not product only.
+    /// </summary>
+    private static string BuildLineKey( string productId, string? variantId ) =>
+        $"{productId}\u001f{NormalizeVariantId( variantId )}";
+
+    private static string NormalizeVariantId( string? variantId ) =>
+        string.IsNullOrWhiteSpace( variantId )
+            ? string.Empty
+            : ShopifyIds.NormalizeVariantId( variantId.Trim() );
+
+    private static bool TrySplitLineKey( string lineKey, out string productId, out string variantId )
+    {
+        productId = string.Empty;
+        variantId = string.Empty;
+        if (string.IsNullOrWhiteSpace( lineKey ))
+        {
+            return false;
+        }
+
+        int sep = lineKey.IndexOf( '\u001f' );
+        if (sep < 0)
+        {
+            productId = lineKey;
+            return !string.IsNullOrWhiteSpace( productId );
+        }
+
+        productId = lineKey[..sep];
+        variantId = sep + 1 < lineKey.Length ? lineKey[(sep + 1)..] : string.Empty;
+        return !string.IsNullOrWhiteSpace( productId );
     }
 
     private sealed class OfferBucket

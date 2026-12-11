@@ -2,7 +2,13 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { FiEdit2, FiExternalLink, FiSearch, FiX } from 'react-icons/fi';
+import {
+  FiDownload,
+  FiEdit2,
+  FiExternalLink,
+  FiSearch,
+  FiX,
+} from 'react-icons/fi';
 import ProposeToBukinistkaModal, {
   type ProposeToBukinistkaDraft,
 } from '@/components/products/ProposeToBukinistkaModal';
@@ -31,6 +37,7 @@ import {
   syncBukinistkaPosSales,
   type BukinistkaPosSale,
 } from '@/lib/api/bukinistka-sales';
+import { exportBukinistkaPosSalesToExcel } from '@/lib/bukinistka/salesExport';
 
 type MainTabId = 'offers' | 'sales';
 type OffersSubTabId = 'sent' | 'received';
@@ -62,6 +69,42 @@ function formatDate(value: string): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+const MONTHS_BE = [
+  'Студзень',
+  'Люты',
+  'Сакавік',
+  'Красавік',
+  'Май',
+  'Чэрвень',
+  'Ліпень',
+  'Жнівень',
+  'Верасень',
+  'Кастрычнік',
+  'Лістапад',
+  'Снежань',
+] as const;
+
+/** Calendar month key in Europe/Warsaw (yyyy-MM), matching the Дата column. */
+function soldMonthKeyWarsaw(value: string): string | null {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Warsaw',
+    year: 'numeric',
+    month: '2-digit',
+  }).format(date);
+}
+
+function formatMonthKeyBe(monthKey: string): string {
+  const match = /^(\d{4})-(\d{2})$/.exec(monthKey);
+  if (!match) return monthKey;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const name =
+    month >= 1 && month <= 12 ? MONTHS_BE[month - 1] : `Месяц ${month}`;
+  return `${name} ${year}`;
 }
 
 function supplierKey(name: string | null | undefined): string {
@@ -470,6 +513,8 @@ export default function BukinistykaClient() {
   const [salesSyncing, setSalesSyncing] = useState(false);
   const [invoiceOpen, setInvoiceOpen] = useState(false);
   const [salesSearchQuery, setSalesSearchQuery] = useState('');
+  /** Empty = all months. Value is yyyy-MM in Europe/Warsaw. */
+  const [salesMonthFilter, setSalesMonthFilter] = useState('');
   const [selectedSaleSuppliers, setSelectedSaleSuppliers] = useState<string[]>(
     []
   );
@@ -532,15 +577,11 @@ export default function BukinistykaClient() {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    Promise.all([
-      fetchKirmaSentBukinistkaOffers(),
-      fetchKirmaReceivedBukinistkaOffers(),
-    ])
-      .then(([sent, received]) => {
-        if (!cancelled) {
-          setSentOffers(sent);
-          setReceivedOffers(received);
-        }
+
+    // Load independently — a timeout on received must not blank the sent tab.
+    const sentPromise = fetchKirmaSentBukinistkaOffers()
+      .then((sent) => {
+        if (!cancelled) setSentOffers(sent);
       })
       .catch((err: unknown) => {
         if (!cancelled) {
@@ -548,10 +589,26 @@ export default function BukinistykaClient() {
             err instanceof Error ? err.message : 'Памылка загрузкі прапаноў'
           );
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
       });
+
+    const receivedPromise = fetchKirmaReceivedBukinistkaOffers()
+      .then((received) => {
+        if (!cancelled) setReceivedOffers(received);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : 'Не ўдалося загрузіць атрыманыя прапановы.'
+          );
+        }
+      });
+
+    void Promise.allSettled([sentPromise, receivedPromise]).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+
     return () => {
       cancelled = true;
     };
@@ -806,9 +863,22 @@ export default function BukinistykaClient() {
     );
   }, [sales]);
 
+  const salesMonthOptions = useMemo(() => {
+    const keys = new Set<string>();
+    for (const row of sales) {
+      const key = soldMonthKeyWarsaw(row.soldAtUtc);
+      if (key) keys.add(key);
+    }
+    return Array.from(keys).sort((a, b) => b.localeCompare(a));
+  }, [sales]);
+
   const filteredSales = useMemo(() => {
     const search = salesSearchQuery.trim().toLowerCase();
     return sales.filter((row) => {
+      if (salesMonthFilter) {
+        const key = soldMonthKeyWarsaw(row.soldAtUtc);
+        if (key !== salesMonthFilter) return false;
+      }
       if (
         selectedSaleSuppliers.length > 0 &&
         !selectedSaleSuppliers.includes(supplierKey(row.supplierName))
@@ -818,7 +888,7 @@ export default function BukinistykaClient() {
       if (!search) return true;
       return row.productName.toLowerCase().includes(search);
     });
-  }, [sales, salesSearchQuery, selectedSaleSuppliers]);
+  }, [sales, salesSearchQuery, selectedSaleSuppliers, salesMonthFilter]);
 
   const salesTotals = useMemo(() => {
     let units = 0;
@@ -895,11 +965,9 @@ export default function BukinistykaClient() {
     }
   };
 
-  const handleAcceptReceived = async (input: {
-    shopifyProductId: string;
-    shopifyVariantId?: string;
-    salePrice?: number | null;
-  }) => {
+  const handleAcceptReceived = async (
+    input: Parameters<typeof acceptBukinistkaOfferByKirma>[1]
+  ) => {
     if (!acceptOffer) return;
     setAcceptSubmitting(true);
     setAcceptError(null);
@@ -910,7 +978,11 @@ export default function BukinistykaClient() {
       );
       setAcceptOffer(null);
       setError(null);
-      setNotice(result.shopifySyncWarning);
+      const parts = [
+        result.shopifySyncWarning,
+        result.supplyId ? `Пастаўка #${result.supplyId} абноўлена.` : null,
+      ].filter(Boolean);
+      setNotice(parts.length > 0 ? parts.join(' ') : null);
       notifyBukinistkaOffersChanged();
     } catch (err: unknown) {
       setAcceptError(
@@ -1231,6 +1303,21 @@ export default function BukinistykaClient() {
                 </button>
                 <button
                   type="button"
+                  disabled={salesLoading || filteredSales.length === 0}
+                  onClick={() => {
+                    exportBukinistkaPosSalesToExcel(filteredSales, {
+                      monthLabel: salesMonthFilter
+                        ? formatMonthKeyBe(salesMonthFilter)
+                        : 'усе',
+                    });
+                  }}
+                  className="inline-flex items-center gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-800 transition hover:bg-gray-50 disabled:opacity-50"
+                >
+                  <FiDownload className="size-4" aria-hidden />
+                  Excel
+                </button>
+                <button
+                  type="button"
                   disabled={salesSyncing || salesLoading}
                   onClick={() => {
                     void handleSalesSync();
@@ -1273,6 +1360,23 @@ export default function BukinistykaClient() {
                       className="w-full rounded-lg border border-gray-200 bg-white py-2 pl-9 pr-3 text-sm text-gray-900 outline-none ring-primary/30 focus:border-primary focus:ring-2"
                     />
                   </div>
+                  <label className="flex items-center gap-2 text-sm text-gray-700">
+                    <span className="whitespace-nowrap text-gray-500">
+                      Месяц
+                    </span>
+                    <select
+                      value={salesMonthFilter}
+                      onChange={(e) => setSalesMonthFilter(e.target.value)}
+                      className="rounded-lg border border-gray-200 bg-white px-2.5 py-2 text-sm text-gray-900 outline-none ring-primary/30 focus:border-primary focus:ring-2"
+                    >
+                      <option value="">Усе месяцы</option>
+                      {salesMonthOptions.map((key) => (
+                        <option key={key} value={key}>
+                          {formatMonthKeyBe(key)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                   <p className="text-sm text-gray-700">
                     Радкоў: {salesTotals.rows} · Тавараў: {salesTotals.units} ·
                     Брута:{' '}
@@ -1286,12 +1390,13 @@ export default function BukinistykaClient() {
                   <table className="w-full table-fixed divide-y divide-gray-100 text-left text-sm">
                     <thead className="bg-gray-50 text-xs font-semibold uppercase tracking-wide text-gray-500">
                       <tr>
-                        <th className="w-[28%] px-4 py-3">Прадукт</th>
-                        <th className="w-[10%] px-4 py-3 text-right">
+                        <th className="w-[12%] px-4 py-3">Тып</th>
+                        <th className="w-[24%] px-4 py-3">Прадукт</th>
+                        <th className="w-[9%] px-4 py-3 text-right">
                           Колькасць
                         </th>
-                        <th className="w-[12%] px-4 py-3 text-right">Брута</th>
-                        <th className="w-[16%] px-4 py-3">
+                        <th className="w-[11%] px-4 py-3 text-right">Брута</th>
+                        <th className="w-[14%] px-4 py-3">
                           <button
                             type="button"
                             ref={salesSupplierMenu.triggerRef}
@@ -1311,15 +1416,15 @@ export default function BukinistykaClient() {
                             </span>
                           </button>
                         </th>
-                        <th className="w-[16%] px-4 py-3">Заказ Odoo</th>
-                        <th className="w-[18%] px-4 py-3">Дата продажу</th>
+                        <th className="w-[15%] px-4 py-3">Заказ Odoo</th>
+                        <th className="w-[15%] px-4 py-3">Дата продажу</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100 bg-white">
                       {filteredSales.length === 0 ? (
                         <tr>
                           <td
-                            colSpan={6}
+                            colSpan={7}
                             className="px-4 py-8 text-center text-sm text-gray-500"
                           >
                             Нічога не знойдзена.
@@ -1328,6 +1433,11 @@ export default function BukinistykaClient() {
                       ) : (
                         filteredSales.map((row) => (
                           <tr key={row.id} className="align-top">
+                            <td className="px-4 py-3 text-gray-600">
+                              <span className="break-words [overflow-wrap:anywhere]">
+                                {row.productType?.trim() || '—'}
+                              </span>
+                            </td>
                             <td className="px-4 py-3 font-medium text-gray-900">
                               <span className="break-words [overflow-wrap:anywhere]">
                                 {row.productName}

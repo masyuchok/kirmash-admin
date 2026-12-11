@@ -37,6 +37,7 @@ export function readErrorMessage(
   fallback: string
 ): Promise<string> {
   return res
+    .clone()
     .json()
     .then((data) => {
       const error =
@@ -46,15 +47,37 @@ export function readErrorMessage(
             ? data.Error
             : typeof data?.message === 'string'
               ? data.message
-              : null;
+              : typeof data?.title === 'string'
+                ? data.title
+                : null;
       const details =
         typeof data?.details === 'string'
           ? data.details
           : typeof data?.Details === 'string'
             ? data.Details
-            : null;
+            : typeof data?.detail === 'string'
+              ? data.detail
+              : null;
+      const validation =
+        data?.errors && typeof data.errors === 'object'
+          ? Object.values(data.errors as Record<string, unknown>)
+              .flatMap((v) => (Array.isArray(v) ? v : [v]))
+              .filter(
+                (v): v is string => typeof v === 'string' && v.trim() !== ''
+              )
+              .join('; ')
+          : null;
       if (error && details) return `${error}: ${details}`;
-      return error || details || fallback;
+      if (error && validation) return `${error}: ${validation}`;
+      return error || details || validation || fallback;
     })
-    .catch(() => res.text().catch(() => fallback));
+    .catch(async () => {
+      const text = (await res.text().catch(() => '')).trim();
+      if (text) return text.slice(0, 300);
+      if (res.status === 404) return `${fallback} (404)`;
+      if (res.status === 401 || res.status === 403) {
+        return `${fallback} (${res.status})`;
+      }
+      return fallback;
+    });
 }

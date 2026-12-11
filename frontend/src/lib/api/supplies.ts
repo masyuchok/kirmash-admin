@@ -66,6 +66,9 @@ function mapSupplyJsonToListItem(raw: unknown): SupplyListItem {
     }
   }
 
+  const noteRaw = r.note ?? r.Note;
+  const note = typeof noteRaw === 'string' ? noteRaw.trim() : '';
+
   return {
     id: String(Number.isFinite(idNum) ? idNum : ''),
     supplierId: Number.isFinite(supplierIdNum) ? supplierIdNum : 0,
@@ -73,6 +76,7 @@ function mapSupplyJsonToListItem(raw: unknown): SupplyListItem {
     date,
     productNumber,
     totalQuantity,
+    note,
   };
 }
 
@@ -145,11 +149,13 @@ export async function fetchSupplyById(id: number): Promise<SupplyDetails> {
       })
     : [];
 
+  const noteRaw = raw.note ?? raw.Note;
   return {
     id: readInt(raw.id ?? raw.Id),
     supplierId: readInt(raw.supplierId ?? raw.SupplierId),
     supplierName: String(raw.supplierName ?? raw.SupplierName ?? ''),
     date: mapDateToIso(raw.date ?? raw.Date),
+    note: typeof noteRaw === 'string' ? noteRaw : '',
     products,
   };
 }

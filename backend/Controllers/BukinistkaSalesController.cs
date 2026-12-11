@@ -12,17 +12,20 @@ namespace backend.Controllers;
 public class BukinistkaSalesController : ControllerBase
 {
     private readonly BukinistkaPosShopifySyncService _posSync;
+    private readonly BukinistkaOdooOutShopifySyncService _outSync;
     private readonly BukinistkaShopifyOdooDeliverySyncService _deliverySync;
     private readonly BukinistkaPosInvoiceService _invoice;
     private readonly IConfiguration _config;
 
     public BukinistkaSalesController(
         BukinistkaPosShopifySyncService posSync,
+        BukinistkaOdooOutShopifySyncService outSync,
         BukinistkaShopifyOdooDeliverySyncService deliverySync,
         BukinistkaPosInvoiceService invoice,
         IConfiguration config )
     {
         _posSync = posSync;
+        _outSync = outSync;
         _deliverySync = deliverySync;
         _invoice = invoice;
         _config = config;
@@ -80,6 +83,8 @@ public class BukinistkaSalesController : ControllerBase
             RequireBukinistkaSession();
             KirmaBukinistkaPosSyncResultDto pos =
                 await _posSync.SyncAsync( cancellationToken );
+            KirmaBukinistkaPosSyncResultDto odooOut =
+                await _outSync.SyncAsync( cancellationToken );
             KirmaBukinistkaShopifyDeliverySyncResultDto delivery =
                 await _deliverySync.SyncAsync( cancellationToken );
 
@@ -91,6 +96,11 @@ public class BukinistkaSalesController : ControllerBase
                 pos.LinesProcessed,
                 pos.UnitsSynced,
                 pos.SyncedAtUtc,
+                outSkipped = odooOut.Skipped,
+                outSkipReason = odooOut.SkipReason,
+                outPickingsScanned = odooOut.OrdersScanned,
+                outLinesProcessed = odooOut.LinesProcessed,
+                outUnitsSynced = odooOut.UnitsSynced,
                 deliverySkipped = delivery.Skipped,
                 deliverySkipReason = delivery.SkipReason,
                 deliveryOrdersScanned = delivery.OrdersScanned,
@@ -137,6 +147,8 @@ public class BukinistkaSalesController : ControllerBase
         {
             KirmaBukinistkaPosSyncResultDto pos =
                 await _posSync.SyncAsync( cancellationToken );
+            KirmaBukinistkaPosSyncResultDto odooOut =
+                await _outSync.SyncAsync( cancellationToken );
             KirmaBukinistkaShopifyDeliverySyncResultDto delivery =
                 await _deliverySync.SyncAsync( cancellationToken );
 
@@ -148,6 +160,11 @@ public class BukinistkaSalesController : ControllerBase
                 pos.LinesProcessed,
                 pos.UnitsSynced,
                 pos.SyncedAtUtc,
+                outSkipped = odooOut.Skipped,
+                outSkipReason = odooOut.SkipReason,
+                outPickingsScanned = odooOut.OrdersScanned,
+                outLinesProcessed = odooOut.LinesProcessed,
+                outUnitsSynced = odooOut.UnitsSynced,
                 deliverySkipped = delivery.Skipped,
                 deliverySkipReason = delivery.SkipReason,
                 deliveryOrdersScanned = delivery.OrdersScanned,

@@ -8,8 +8,9 @@ namespace backend.Services;
 /// </summary>
 public static class BookAgeRating
 {
+    // Require "+" not followed by a digit — avoid phone numbers like "0 +375…".
     private static readonly Regex ExplicitPlus = new(
-        @"\b(\d{1,2})\s*\+",
+        @"\b(\d{1,2})\s*\+(?!\d)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant );
 
     private static readonly Regex FromAgePhrase = new(

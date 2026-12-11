@@ -93,8 +93,12 @@ function mapOffer(row: Record<string, unknown>): KirmaBukinistkaOffer {
     productAdminUrl: readString(row.productAdminUrl, row.product_admin_url),
     storefrontUrl: readString(row.storefrontUrl, row.storefront_url),
     supplierName: supplier,
-    quantity: readNumber(row.quantity),
-    grossUnitCost: readNumber(row.grossUnitCost, row.gross_unit_cost),
+    quantity: readNumber(row.quantity, row.Quantity),
+    grossUnitCost: readNumber(
+      row.grossUnitCost,
+      row.gross_unit_cost,
+      row.GrossUnitCost
+    ),
     status: readString(row.status) || 'Pending',
     odooProductId: readOptionalNumber(row.odooProductId, row.odoo_product_id),
     odooQuantityBeforeAccept: readOptionalNumber(
@@ -242,18 +246,30 @@ export async function fetchBukinistkaSentOffers(): Promise<
     .filter((o) => o.id > 0);
 }
 
+export type AcceptBukinistkaOfferByKirmaInput = {
+  shopifyProductId: string;
+  shopifyVariantId?: string;
+  salePrice?: number | null;
+  vatRatePercent?: 5 | 23;
+  /** Assignment only: also record a Kirma supply line (no second Shopify +qty). */
+  includeInSupply?: boolean;
+  supplyId?: number | null;
+  supplierId?: number | null;
+  /** YYYY-MM-DD for a new supply. */
+  supplyDate?: string | null;
+  /** Note for a new supply only. */
+  supplyNote?: string | null;
+};
+
 export type AcceptBukinistkaOfferByKirmaResult = {
   offer: KirmaBukinistkaOffer;
   shopifySyncWarning: string | null;
+  supplyId: number | null;
 };
 
 export async function acceptBukinistkaOfferByKirma(
   id: number,
-  input: {
-    shopifyProductId: string;
-    shopifyVariantId?: string;
-    salePrice?: number | null;
-  }
+  input: AcceptBukinistkaOfferByKirmaInput
 ): Promise<AcceptBukinistkaOfferByKirmaResult> {
   const res = await fetch(
     `${getApiBaseUrl()}/bukinistka/offers/${id}/accept-by-kirma`,
@@ -265,6 +281,12 @@ export async function acceptBukinistkaOfferByKirma(
         shopifyProductId: input.shopifyProductId,
         shopifyVariantId: input.shopifyVariantId || null,
         salePrice: input.salePrice ?? null,
+        vatRatePercent: input.vatRatePercent ?? 5,
+        includeInSupply: Boolean(input.includeInSupply),
+        supplyId: input.includeInSupply ? (input.supplyId ?? null) : null,
+        supplierId: input.includeInSupply ? (input.supplierId ?? null) : null,
+        supplyDate: input.includeInSupply ? (input.supplyDate ?? null) : null,
+        supplyNote: input.includeInSupply ? (input.supplyNote ?? null) : null,
       }),
     }
   );
@@ -281,12 +303,15 @@ export async function acceptBukinistkaOfferByKirma(
       ? (data.offer as Record<string, unknown>)
       : data;
   const warningRaw = data.shopifySyncWarning ?? data.shopify_sync_warning;
+  const supplyIdRaw = Number(data.supplyId ?? data.SupplyId ?? 0);
   return {
     offer: mapOffer(offerRaw),
     shopifySyncWarning:
       typeof warningRaw === 'string' && warningRaw.trim()
         ? warningRaw.trim()
         : null,
+    supplyId:
+      Number.isFinite(supplyIdRaw) && supplyIdRaw > 0 ? supplyIdRaw : null,
   };
 }
 
@@ -295,6 +320,10 @@ export type KirmaCreateShopifyProductPreview = {
   productAuthor: string;
   grossUnitCost: number;
   odooListPrice: number | null;
+  /** Live Odoo qty_available for the offer product. */
+  odooQuantityInStock: number | null;
+  /** Quantity stored on the offer row. */
+  offerQuantity: number | null;
   vendor: string | null;
   productType: string | null;
   barcodeDigits: string | null;
@@ -348,6 +377,16 @@ export async function fetchKirmaCreateShopifyProductPreview(
     productAuthor: readString(data.productAuthor, data.product_author),
     grossUnitCost: readNumber(data.grossUnitCost, data.gross_unit_cost),
     odooListPrice: readOptionalNumber(data.odooListPrice, data.odoo_list_price),
+    odooQuantityInStock: readOptionalNumber(
+      data.odooQuantityInStock,
+      data.odoo_quantity_in_stock,
+      data.OdooQuantityInStock
+    ),
+    offerQuantity: readOptionalNumber(
+      data.offerQuantity,
+      data.offer_quantity,
+      data.OfferQuantity
+    ),
     vendor:
       typeof data.vendor === 'string' && data.vendor.trim()
         ? data.vendor.trim()

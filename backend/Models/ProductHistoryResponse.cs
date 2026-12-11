@@ -8,6 +8,7 @@ namespace backend.Models
         public List<ProductHistorySaleEvent> Sales { get; set; } = new();
         public List<ProductHistoryPaymentEvent> Payments { get; set; } = new();
         public List<ProductHistoryBukinistkaOfferEvent> BukinistkaOffers { get; set; } = new();
+        public List<ProductHistoryConsignmentEvent> ConsignmentTransfers { get; set; } = new();
     }
 
     public class ProductHistorySupplyEvent
